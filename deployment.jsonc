@@ -1,14 +1,14 @@
 {
   // Cloudflare account that owns every Worker and provisioned resource.
   // Find it: https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/
-  "accountId": "<CLOUDFLARE_ACCOUNT_ID>",
+  "accountId": "368715b170693abe42a20c7555b49ff3",
 
   // The deployment's public origin, used for PUBLIC_BASE_URL and to scope Context data.
   // null derives it from workers.router.route.customDomain.
   // Required when the router uses workersDev: the account's workers.dev subdomain is not
   // knowable from this file. Write it as a bare origin, no path and no trailing slash --
   // "https://<router-name>.<subdomain>.workers.dev".
-  "publicBaseUrl": null,
+  "publicBaseUrl": "https://cfos-exp.almostprod.workers.dev",
 
   // Worker names are permanent service identities. Keep them unique within the account.
   // Reference: docs/customization.md#workers-and-routing
@@ -16,21 +16,21 @@
     // Owns the public URL and serves the frontend. Proxies /api and /blueprint-screenshot to the
     // Workshop, and /gatekeeper/<name> to the matching Gatekeeper.
     "router": {
-      "name": "<ROUTER_WORKER_NAME>",
+      "name": "cfos-exp",
 
       // Production: use a hostname in an active Cloudflare zone. Wrangler creates DNS and TLS.
       // Evaluation: replace this with "route": { "workersDev": true } and set publicBaseUrl above.
       // https://developers.cloudflare.com/workers/configuration/routing/custom-domains/
-      "route": { "customDomain": "os.example.com" }
+      "route": { "workersDev": true }
     },
 
     // The Workshop backend. No public route: the router reaches it over a service binding.
-    "workshop": { "name": "<WORKSHOP_WORKER_NAME>" },
-    "context": { "name": "<CONTEXT_WORKER_NAME>" },
+    "workshop": { "name": "cfos-exp-backend" },
+    "context": { "name": "cfos-exp-gk-context" },
 
     // The Scheduler Gatekeeper, which gives agents scheduled and recurring work. Ambient like
     // the Context Gatekeeper
-    "scheduler": { "name": "<SCHEDULER_WORKER_NAME>" },
+    "scheduler": { "name": "cfos-exp-gk-scheduler" },
 
     // The Web Search Gatekeeper, which lets agents search the public web. Ambient too. It searches
     // through aiGateway.name below when that gateway is in this account, and through the account's
@@ -38,10 +38,10 @@
     // separately from models: load AI Gateway credits on the account, or store a Ceramic key
     // (alias "default") on the gateway it actually searches through, or every search fails.
     // See docs/customization.md#workers-and-routing.
-    "websearch": { "name": "<WEBSEARCH_WORKER_NAME>" },
+    "websearch": { "name": "cfos-exp-gk-websearch" },
 
-    "customGatekeeper": { "name": "<CUSTOM_GATEKEEPER_WORKER_NAME>" },
-    "errorReporter": { "name": "<ERROR_REPORTER_WORKER_NAME>" }
+    "customGatekeeper": { "name": "cfos-exp-gk-custom" },
+    "errorReporter": { "name": "cfos-exp-errors" }
   },
 
   // Optional upstream Gatekeepers (GitHub, Slack, ...), keyed by slug, each its own Worker:
@@ -58,9 +58,9 @@
   // "admins" gates /admin in every sign-in method.
   // Reference: docs/customization.md#sign-in-methods
   "access": {
-    "issuer": "https://<TEAM_NAME>.cloudflareaccess.com",
-    "audience": "<ACCESS_AUDIENCE>",
-    "admins": ["<ADMIN_EMAIL>"]
+    "issuer": "https://almostproductive.cloudflareaccess.com",
+    "audience": "7f118f691755fec427518fa1127725327ad2474d0878d35645c1b5ec3be29ef3",
+    "admins": ["anthony.mcclosky@gmail.com"]
   },
 
   // Model catalog served through Cloudflare AI Gateway. Enabled by default: the Workshop reaches
@@ -106,8 +106,8 @@
   // Reference: docs/customization.md#custom-gatekeepers
   "customGatekeeper": {
     "enabled": true,
-    "name": "<ORGANIZATION_DISPLAY_NAME>",
-    "message": "<ORGANIZATION_GUIDANCE>"
+    "name": "almostprod",
+    "message": "This is an evaluation instance of Cloudflare OS for learning and trying out extensions."
   },
 
   // Explicit backend issue reports go to a private Worker that emits structured console errors.
@@ -115,7 +115,7 @@
   // Reference: docs/observability.md#quick-start
   "errorReporting": {
     "enabled": true,
-    "environment": "production",
+    "environment": "evaluation",
     "release": null
   },
 
