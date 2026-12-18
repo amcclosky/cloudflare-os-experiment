@@ -52,7 +52,10 @@
   "gatekeepers": {
     "github": { "name": "cfos-exp-gk-github" },
     // packages/gatekeeper-fastmail: read-only Fastmail mail, connected with an API token.
-    "fastmail": { "name": "cfos-exp-gk-fastmail" }
+    "fastmail": { "name": "cfos-exp-gk-fastmail" },
+    // Gmail, Docs, Sheets, Slides, Drive, Calendar, Chat, Tasks and BigQuery. Binds upstream's PDF
+    // renderer, deployed beside it as cfos-exp-pdf-renderer (workers.pdfRenderer).
+    "google": { "name": "cfos-exp-gk-google" }
   },
 
   // This starter deploys Cloudflare Access mode. Cloudflare OS also supports built-in password
