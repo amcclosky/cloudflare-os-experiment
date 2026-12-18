@@ -77,6 +77,33 @@ test("offers upstream's installable Gatekeepers, as the hosted catalog would", a
     .some((name) => name.endsWith("gatekeeper-kit")));
 });
 
+test("offers this repository's own Gatekeepers after upstream's, built here, with the inputs they declare", async () => {
+  const catalog = await loadCatalog(ROOT);
+  const fastmail = catalog.offered.find((gatekeeper) => gatekeeper.slug === "fastmail")!;
+  assert.equal(fastmail.own, true);
+  assert.equal(fastmail.packageDir, "packages/gatekeeper-fastmail");
+  assert.equal(fastmail.packageName, "gatekeeper-fastmail");
+  // Its deploy-inputs.json declares none, overriding upstream's default OAuth credentials.
+  assert.deepEqual(fastmail.secrets, []);
+  assert.deepEqual(fastmail.vars, []);
+  assert.equal(fastmail.readme, "packages/gatekeeper-fastmail/README.md");
+  assert.equal(catalog.offered.find((gatekeeper) => gatekeeper.slug === "github")!.own, undefined);
+});
+
+test("excludes an own Gatekeeper whose slug upstream already offers, rather than swap it in", async (t) => {
+  const root = scratchPackages(t, ["gatekeeper-github"]);
+  const own = join(root, "packages", "gatekeeper-github");
+  mkdirSync(own, { recursive: true });
+  for (const file of ["wrangler.jsonc", "package.json"]) {
+    cpSync(join(ROOT, "cloudflare-os", "packages", "gatekeeper-github", file), join(own, file));
+  }
+  const catalog = await loadCatalog(root);
+  assert.deepEqual(catalog.offered.map((gatekeeper) => [gatekeeper.slug, gatekeeper.packageDir]),
+    [["github", "cloudflare-os/packages/gatekeeper-github"]]);
+  assert.match(catalog.excluded.find((gatekeeper) => gatekeeper.package === "gatekeeper-github")!.reason,
+    /already offers a Gatekeeper with its slug/);
+});
+
 test("the shared test catalog says what the real one says", async () => {
   const real = await loadCatalog(ROOT);
   const fake = testCatalogWithGitlab();

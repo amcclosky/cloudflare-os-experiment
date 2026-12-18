@@ -1,4 +1,4 @@
-// The optional upstream Gatekeepers a deployment can add, as data. `gatekeeper-catalog.ts` builds the
+// The optional Gatekeepers a deployment can add, upstream's and this repository's own, as data. `gatekeeper-catalog.ts` builds the
 // catalog from the submodule's packages with upstream's own release logic, the same scan the hosted
 // deploy service's catalog comes from; everything here works on the result, with no I/O.
 
@@ -26,6 +26,11 @@ export interface CatalogGatekeeper {
   packageDir: string;
   /** Its `package.json` name, which `vp run -F` builds it by. */
   packageName: string;
+  /**
+   * This repository's own package (`packages/gatekeeper-*`), built in its workspace. Absent for
+   * the submodule's, built in the submodule's workspace.
+   */
+  own?: true;
   /** Upstream's release preinstalls it on every hosted instance. */
   preinstall: boolean;
   /** Upstream allows one install per instance. */
@@ -49,7 +54,7 @@ export interface ExcludedGatekeeper {
   reason: string;
 }
 
-/** What the submodule offers. */
+/** What the submodule and this repository offer. */
 export interface GatekeeperCatalog {
   offered: CatalogGatekeeper[];
   excluded: ExcludedGatekeeper[];

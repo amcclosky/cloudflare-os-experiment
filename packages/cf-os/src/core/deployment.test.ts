@@ -859,6 +859,28 @@ test("locates and names every Worker by its id", () => {
   ]);
 });
 
+test("builds this repository's own optional Gatekeeper in its own workspace, and binds and routes it as any", async () => {
+  const ownCatalog = testCatalog();
+  const github = ownCatalog.offered.find((gatekeeper) => gatekeeper.slug === "github")!;
+  ownCatalog.offered.push({
+    ...github, slug: "acmemail", packageName: "gatekeeper-acmemail", packageDir: "packages/gatekeeper-acmemail",
+    own: true, secrets: [],
+  });
+  const config = variant((c) => {
+    c.gatekeepers = { github: { name: "acme-cloudflare-os-github" }, acmemail: { name: "acme-cloudflare-os-acmemail" } };
+  });
+  assert.equal(workerDir("gatekeepers.acmemail", ownCatalog), "packages/gatekeeper-acmemail");
+  const builds = buildCommands(config, ownCatalog).flat().map(({ args }) => args.join(" "));
+  assert.ok(builds.includes("exec vp run -F gatekeeper-acmemail --no-cache build"), builds.join("\n"));
+  // Upstream's still build in the submodule's workspace.
+  assert.ok(builds.includes("--dir cloudflare-os exec vp run -F @gadgets/github-gatekeeper --no-cache build"));
+  const generated = generateConfigs(config, await baseConfigs(), ownCatalog);
+  assert.ok(generated.router.services!.some((service) =>
+    service.binding === "GATEKEEPER_ACMEMAIL" && service.service === "acme-cloudflare-os-acmemail"));
+  assert.ok(generated.workshop.services!.some((service) => service.binding === "GATEKEEPER_ACMEMAIL"));
+  assert.ok(deployOrder(config, ownCatalog).includes("gatekeepers.acmemail"));
+});
+
 test("with the custom Gatekeeper off, deploys nothing of it", async () => {
   const off = variant((c) => {
     // Its names are ignored, so their placeholders are too.

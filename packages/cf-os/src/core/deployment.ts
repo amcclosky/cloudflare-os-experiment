@@ -975,7 +975,11 @@ export function buildCommands(config: DeploymentConfig, catalog: GatekeeperCatal
     // codegen (cloudflare-os/scripts/gatekeeper-configurator-vite-config.ts), and the outer
     // `--no-cache` reaches that dependency too -- measured: both run with "cache disabled". Their
     // wrangler `build.command` then runs capnweb-validate at deploy time, as Web Search's does.
-    ...gatekeeperSlugs(config).map((slug) => [{ args: submoduleBuild(offeredGatekeeper(catalog, slug).packageName) }]),
+    // This repository's own Gatekeepers build in its own workspace.
+    ...gatekeeperSlugs(config).map((slug) => {
+      const { own, packageName } = offeredGatekeeper(catalog, slug);
+      return [{ args: own ? ownBuild(packageName) : submoduleBuild(packageName) }];
+    }),
     // Access mode is a build-time constant in the frontend bundle (`src/useAuth.ts`), so it is set
     // here rather than inherited: a bundle built under a different value is wrong, not just stale.
     [{ args: submoduleBuild("@gadgets/workshop-frontend"), env: { VITE_CF_ACCESS_MODE: "true" } }],

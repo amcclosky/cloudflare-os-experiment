@@ -83,6 +83,8 @@ On a custom domain the hostname is yours and has nothing to do with any Worker n
 
 Upstream ships more Gatekeepers than the ones this starter always deploys: GitHub, Google, Slack and others. `pnpm cf-os init` offers the ones the hosted deploy offers, each package once, from a catalog built from the pinned submodule; one the starter cannot deploy from a name alone (Email, or any with KV, R2, service or Artifacts bindings) is never offered, and selecting it fails `pnpm cf-os check` with the reason. The one service binding allowed is to upstream's PDF renderer, which Google's binds: selecting Google deploys the renderer as well (`workers.pdfRenderer`, under [Workers and routing](#workers-and-routing)).
 
+The catalog also offers this repository's own Gatekeeper Workers, `packages/gatekeeper-*`, read by the same rules (a `wrangler.jsonc` with a `GatekeeperVendor` entrypoint, plus an optional `deploy-inputs.json` naming its inputs, which defaults to an OAuth client's `CLIENT_ID` and `CLIENT_SECRET` secrets). They come after upstream's, are built in this workspace rather than the submodule's, and are deployed and routed like any other optional Gatekeeper. One whose slug upstream already offers is excluded, so moving the pin never swaps the code behind a slug. `packages/gatekeeper-fastmail` is one: its `deploy-inputs.json` is `[]`, so it takes no secrets.
+
 Each one is an entry under `gatekeepers`, keyed by its slug:
 
 ```jsonc
