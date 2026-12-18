@@ -149,6 +149,9 @@ importers:
 
   packages/gatekeeper-fastmail:
     dependencies:
+      '@gadgets/configurator-ui':
+        specifier: link:../../cloudflare-os/packages/configurator-ui
+        version: link:../../cloudflare-os/packages/configurator-ui
       '@gadgets/gatekeeper-kit':
         specifier: link:../../cloudflare-os/packages/gatekeeper-kit
         version: link:../../cloudflare-os/packages/gatekeeper-kit

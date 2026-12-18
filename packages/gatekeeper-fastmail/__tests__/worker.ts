@@ -12,7 +12,9 @@ import type {
   ConnectHandoff, GatekeeperConnectCallback, ObservationDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
 import type { AccountProps, FastmailAccount } from "../src/account.js";
-import { FastmailMailboxGatekeeper, FastmailVerifier, type MailboxProps } from "../src/fastmail.js";
+import {
+  FastmailMailboxGatekeeper, FastmailUser, FastmailVerifier, type MailboxProps,
+} from "../src/fastmail.js";
 
 export { default } from "../src/index.js";
 // Named, not `export *`: the pool discovers `ctx.exports` by statically analyzing this entry file
@@ -33,6 +35,9 @@ export class TestGatekeeper extends FastmailMailboxGatekeeper {}
  * `WorkerEntrypoint` is not registered in `ctx.exports`, and an undecorated subclass is.
  */
 export class TestVerifier extends FastmailVerifier {}
+
+/** The account entrypoint, reachable for tests for the same reason as `TestVerifier`. */
+export class TestUser extends FastmailUser {}
 
 /** How many first connects each account completed, and how often it reported its token dead. */
 const completions = new Map<string, number>();
@@ -94,6 +99,7 @@ function plain(value: unknown): unknown {
 type TestExports = {
   TestGatekeeper(options: { props: MailboxProps }): DurableObjectClass;
   TestVerifier(options: { props: AccountProps }): Fetcher;
+  TestUser(options: { props: AccountProps }): Fetcher<FastmailUser>;
   TestCallback(options: { props: AccountProps }): Fetcher<GatekeeperConnectCallback>;
   FastmailAccount: DurableObjectNamespace<FastmailAccount>;
 };
@@ -169,6 +175,20 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
         id, verifier: this.#exports.TestVerifier({ props: { userObjectId } }),
       })),
       subresources));
+  }
+
+  /**
+   * Opens the configurator of `resourceTypeId` on the account, as the Workshop does, and makes one
+   * call on its `ui`, or none, returning the frame's HTML length with the call's result.
+   */
+  async configurator(userObjectId: string, resourceTypeId: string, [method, ...args]: [string?, ...unknown[]] = []):
+      Promise<Outcome<{ htmlLength: number; result?: unknown }>> {
+    return await outcome(async () => {
+      const frame = await this.#exports.TestUser({ props: { userObjectId } }).startResourceConfigurator(resourceTypeId);
+      const ui = frame.ui as unknown as Record<string, (...rest: unknown[]) => Promise<unknown>>;
+      const result = method === undefined ? undefined : plain(await ui[method](...args));
+      return { htmlLength: frame.iframeHtml.length, ...(method === undefined ? {} : { result }) };
+    });
   }
 
   /** Arms a first connect of `userObjectId`, as `GatekeeperVendor.connectAccount()` does. */

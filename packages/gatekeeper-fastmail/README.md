@@ -1,8 +1,7 @@
 # Fastmail Gatekeeper
 
-A read-only Fastmail mailbox for agents and Gadgets, over JMAP. **Not offered yet:** connecting,
-the mailbox session and observer checks work, but the resource configurator isn't built, so the
-vendor lists no resources and the Workshop doesn't offer Fastmail. The agent API
+A read-only Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, the
+mailbox session, observer checks and the folder picker all work. The agent API
 (`src/types.d.ts`) is still a draft for review. `cf-os` does not deploy this package; it is wired in like
 `packages/custom-gatekeeper` once it works.
 
@@ -32,6 +31,16 @@ Google's gatekeeper keeps to itself today is shared.
 Every JMAP URL the session names (`apiUrl`, `downloadUrl`) must be HTTPS on a Fastmail host, since
 the token goes with each request. A token Fastmail refuses during a read is treated as dead: the
 Workshop is told once, and reads ask for a reconnect until one lands.
+
+## Choosing what to connect
+
+The configurator (`src/configurator/fastmail-configurator-ui.tsx`) is a folder picker: all mail at
+the top, then the folder tree, with Fastmail's own folders first and a search over folder names. The
+frame gets the whole tree in one call and trades refs with the gatekeeper, which writes the
+resource URL a choice binds and reads a pre-filled URL back. A folder that can't be bound is shown
+with why: the top-level Inbox, whose URL stands for the whole mailbox; a name a URL can't hold; or
+a folder with a same-named sibling, which a path can't single out. A pre-filled URL for a folder the
+account doesn't have selects nothing, never the whole mailbox.
 
 ## Connecting
 
@@ -68,11 +77,15 @@ upstream's contract for new gatekeepers asks.
 ## Check
 
 ```sh
+pnpm --filter gatekeeper-fastmail exec vp run build:configurator
 pnpm --filter gatekeeper-fastmail exec tsc --noEmit
 pnpm --filter gatekeeper-fastmail exec vitest run
 pnpm --filter gatekeeper-fastmail exec wrangler deploy --dry-run
 ```
 
+`build` and `test` run `build:configurator` first (upstream's builder, through
+`@gadgets/scripts`), which writes the frame to `src/generated/`, untracked; run
+`pnpm exec vp run build:configurator` here before a lone `tsc`, `vitest` or `wrangler` call.
 Vitest refuses to start if `src/types.txt` is no longer a symlink to `src/types.d.ts`. After
 changing `wrangler.jsonc`, rerun `pnpm exec wrangler types` here and point `mainModule` in
 `worker-configuration.d.ts` back at `./src/index`.

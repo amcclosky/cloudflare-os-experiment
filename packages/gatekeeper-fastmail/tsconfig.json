@@ -5,6 +5,9 @@
     "lib": ["ESNext"],
     "module": "ESNext",
     "moduleResolution": "bundler",
+    // The configurator frame (src/configurator/*-ui.tsx) renders with the runtime's `h`.
+    "jsx": "react",
+    "jsxFactory": "h",
     "types": ["./worker-configuration.d.ts"],
     // TypeScript 7 requires this explicitly once outDir is set (TS5011).
     "rootDir": ".",

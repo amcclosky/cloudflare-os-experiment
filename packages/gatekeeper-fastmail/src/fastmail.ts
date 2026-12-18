@@ -1,6 +1,5 @@
-// The Fastmail gatekeeper's Worker classes. Connecting with a pasted API token, the read-only
-// mailbox session and observer checks work; the resource configurator is not built yet, so the
-// vendor lists no resources, which keeps Fastmail out of the Workshop's connectors until it is.
+// The Fastmail gatekeeper's Worker classes: the vendor, a connected account (`FastmailUser`), a
+// mailbox binding, and the observer oracle.
 
 import { DurableObject, RpcStub, WorkerEntrypoint } from "cloudflare:workers";
 import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
@@ -31,13 +30,14 @@ import {
   parseMailboxUrl,
   type MailboxTarget,
 } from "./resources.js";
+import { JmapConnection } from "./connection.js";
+import { FastmailConfiguratorUI } from "./configurator.js";
+import CONFIGURATOR_HTML from "./generated/fastmail-configurator-ui.txt";
 import {
   MailboxContext, MailboxSessionImpl, ScopedSessionImpl, resolveFolderPath,
 } from "./session.js";
 import type { AccountProps } from "./account.js";
 import { connectUrl } from "./connect.js";
-
-const NOT_BUILT = "Fastmail connections are not available yet.";
 
 /** Describes the Fastmail service. */
 export function describeFastmailVendor(): VendorDescription {
@@ -96,7 +96,8 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
       const { FastmailAccount } = this.ctx.exports;
       const context = new MailboxContext({
         // A fresh stub per read: the session can outlive the call that opened it.
-        account: () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId)),
+        connection: new JmapConnection(
+          () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId))),
         queue,
         folderId: reader => this.#folderId(reader),
       });
@@ -202,8 +203,15 @@ export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
     };
   }
 
-  startResourceConfigurator(_resourceTypeId: string): Promise<ResourceConfiguratorFrame> {
-    throw new Error(NOT_BUILT);
+  /** The folder picker. Older Workshops name the type by its URL pattern rather than its ID. */
+  async startResourceConfigurator(resourceTypeId: string): Promise<ResourceConfiguratorFrame> {
+    if (resourceTypeId !== MAILBOX_RESOURCE.id && resourceTypeId !== MAILBOX_RESOURCE.urlPattern) {
+      throw new Error(`Fastmail has no resource type ${resourceTypeId}.`);
+    }
+    const { FastmailAccount } = this.ctx.exports;
+    const connection = new JmapConnection(
+      () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId)));
+    return { iframeHtml: CONFIGURATOR_HTML, ui: new RpcStub(new FastmailConfiguratorUI(connection)) };
   }
 
   /** The token's scopes are its grant, and a connected token always reaches mail. */
@@ -269,9 +277,8 @@ export class GatekeeperVendor extends WorkerEntrypoint<Cloudflare.Env> {
     return { url: connectUrl(this.env, id.toString(), linkNonce) };
   }
 
-  /** Empty until connecting works, which hides Fastmail from the Workshop's connectors. */
   async getSupportedResources(_options?: { userId?: string }): Promise<SupportedResource[]> {
-    return [];
+    return SUPPORTED_RESOURCES;
   }
 
   async getTypeScriptTypes(): Promise<string> {

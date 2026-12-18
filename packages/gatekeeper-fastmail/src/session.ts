@@ -1,21 +1,18 @@
 // The read-only mailbox session an agent or Gadget holds, and the conversation, message and
 // attachment capabilities it hands out.
 //
-// Every read is one JMAP request with the connection's token, read through the kit's
-// `CredentialSource`, so a token Fastmail refuses is reported once and the user asked to
-// reconnect. Every read that returns data reports the account it came from (`account/<id>`), and
+// Every read is one JMAP request with the connection's token (see `JmapConnection`). Every read that returns data reports the account it came from (`account/<id>`), and
 // nothing is cached: a read always shows Fastmail's current state.
 
 import { RpcTarget, type RpcStub } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
 import { OffsetCursor } from "@gadgets/gatekeeper-kit/cursors";
-import { CredentialSource, type AccountCredentialStub } from "@gadgets/gatekeeper-kit/credentials";
 import { ResponseTooLargeError } from "@gadgets/gatekeeper-kit/response-body";
 import type { ApprovalQueue, ObservationDescription } from "@gadgets/workshop-shared/gatekeeper";
-import { RECONNECT_MESSAGE, type StoredToken } from "./account.js";
+import type { JmapConnection } from "./connection.js";
+import { findFolder, folderNames, readFolders } from "./folders.js";
 import {
-  JmapTokenRefusedError, SUBMISSION_CAPABILITY, jmapDownload, jmapRequest, readJmapMailbox,
-  type JmapCall, type JmapEndpoint, type JmapMailbox,
+  SUBMISSION_CAPABILITY, jmapDownload, jmapRequest, type JmapCall, type JmapEndpoint, type JmapMailbox,
 } from "./jmap.js";
 import { accountSubresourceId } from "./resources.js";
 import type {
@@ -67,15 +64,6 @@ type JmapBodyPart = {
   disposition?: string | null;
 };
 
-type JmapMailboxObject = {
-  id: string;
-  name: string;
-  parentId: string | null;
-  role: string | null;
-  totalEmails?: number;
-  unreadEmails?: number;
-};
-
 type GetResponse<T> = { list: T[]; notFound?: string[] };
 
 /** A back-reference to an earlier call's result (RFC 8620 §3.7). */
@@ -87,8 +75,8 @@ function ref(resultOf: string, name: string, path: string) {
 
 /** What a session needs from the binding that opened it. */
 export type SessionOptions = {
-  /** The account Durable Object, for its token. A fresh stub per read. */
-  account(): AccountCredentialStub<StoredToken>;
+  /** The connection's token. */
+  connection: JmapConnection;
   /** The session's approval queue, owned by the session. */
   queue: RpcStub<ApprovalQueue>;
   /** The folder a folder connection is bound to, by ID; null for a whole-mailbox connection. */
@@ -104,52 +92,30 @@ type Observation = ObservationDescription & { subresources: string[] };
  */
 export class MailboxContext {
   readonly queue: RpcStub<ApprovalQueue>;
-  readonly #source: CredentialSource<StoredToken>;
+  readonly connection: JmapConnection;
   readonly #folderId: () => Promise<string | null>;
-  // The live JMAP session each token opens, read once per token per session.
-  readonly #sessions = new Map<string, Promise<JmapMailbox>>();
   #folder?: Promise<string | null>;
   #roles?: Promise<Map<string, string>>;
 
   constructor(options: SessionOptions) {
     this.queue = options.queue;
-    this.#source = new CredentialSource<StoredToken>({
-      account: options.account,
-      isAuthError: error => error instanceof JmapTokenRefusedError,
-      expiredMessage: RECONNECT_MESSAGE,
-      vendorId: "fastmail",
-    });
+    this.connection = options.connection;
     this.#folderId = () => options.folderId(this);
   }
 
-  /**
-   * Runs `operation` with the token and the endpoints its live JMAP session names. The session
-   * must still open the account pinned at connect.
-   */
-  async run<T>(operation: (endpoint: JmapEndpoint, mailbox: JmapMailbox) => Promise<T>): Promise<T> {
-    return await this.#source.run(async stored => {
-      let session = this.#sessions.get(stored.token);
-      if (session === undefined) {
-        session = readJmapMailbox(stored.token);
-        this.#sessions.set(stored.token, session);
-        session.catch(() => this.#sessions.delete(stored.token));
-      }
-      const mailbox = await session;
-      if (mailbox.accountId !== stored.accountId) {
-        throw new Error("This Fastmail token now opens a different account. Reconnect Fastmail.");
-      }
-      return await operation({ ...mailbox, token: stored.token }, mailbox);
-    }, { replayable: true });
+  /** See `JmapConnection.run`. */
+  run<T>(operation: (endpoint: JmapEndpoint, mailbox: JmapMailbox) => Promise<T>): Promise<T> {
+    return this.connection.run(operation);
   }
 
   /** One JMAP request against the connection's account. */
-  async request(calls: (accountId: string) => JmapCall[], using?: string[]) {
-    return await this.run(endpoint => jmapRequest(endpoint, calls(endpoint.accountId), using));
+  request(calls: (accountId: string) => JmapCall[], using?: string[]) {
+    return this.connection.request(calls, using);
   }
 
   /** The account every read reports: the one pinned at connect, which a reconnect keeps. */
   async subresources(): Promise<string[]> {
-    return [accountSubresourceId((await this.#source.get()).accountId)];
+    return [accountSubresourceId(await this.connection.accountId())];
   }
 
   /** Authorizes a read with the account it came from, through `queue` (the session's by default). */
@@ -169,10 +135,8 @@ export class MailboxContext {
 
   /** The mailbox's folders by role (`inbox`, `junk`, `trash`, …), read once per session. */
   roles(): Promise<Map<string, string>> {
-    this.#roles ??= this.request(accountId => [
-      ["Mailbox/get", { accountId, ids: null, properties: ["id", "role"] }, "m"],
-    ]).then(results => new Map((results.get("m") as GetResponse<JmapMailboxObject>).list
-      .filter(mailbox => mailbox.role !== null).map(mailbox => [mailbox.role!, mailbox.id])));
+    this.#roles ??= readFolders(this.connection).then(folders => new Map(folders
+      .filter(folder => folder.role !== null).map(folder => [folder.role!, folder.id])));
     this.#roles.catch(() => { this.#roles = undefined; });
     return this.#roles;
   }
@@ -190,25 +154,11 @@ export class MailboxContext {
  * @throws When no folder, or more than one, has that path.
  */
 export async function resolveFolderPath(context: MailboxContext, path: readonly string[]): Promise<string> {
-  const results = await context.request(accountId => [
-    ["Mailbox/get", { accountId, ids: null, properties: ["id", "name", "parentId", "role"] }, "m"],
-  ]);
-  const mailboxes = (results.get("m") as GetResponse<JmapMailboxObject>).list;
-  let parentId: string | null = null;
-  let found: JmapMailboxObject | undefined;
-  for (const [depth, name] of path.entries()) {
-    const matches = mailboxes.filter(mailbox => mailbox.parentId === parentId && (mailbox.name === name
-      || (depth === 0 && mailbox.role === "inbox" && name.toLowerCase() === "inbox")));
-    if (matches.length !== 1) {
-      throw new Error(matches.length === 0
-        ? `This Fastmail account has no folder ${path.join("/")}.`
-        : `More than one Fastmail folder is named ${path.slice(0, depth + 1).join("/")}.`);
-    }
-    found = matches[0];
-    parentId = found.id;
-  }
-  if (found === undefined) throw new Error("A folder path names at least one folder.");
-  return found.id;
+  const found = findFolder(await readFolders(context.connection), path);
+  if ("folder" in found) return found.folder.id;
+  throw new Error("missing" in found
+    ? `This Fastmail account has no folder ${path.join("/")}.`
+    : `More than one Fastmail folder is named ${path.slice(0, found.ambiguousAt + 1).join("/")}.`);
 }
 
 // ── Plain data ───────────────────────────────────────────────────────
@@ -507,35 +457,8 @@ export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSessio
 @validateRpc()
 export class MailboxSessionImpl extends ScopedSessionImpl implements FastmailMailboxSession {
   async listFolders(): Promise<FastmailFolder[]> {
-    const results = await this.context.request(accountId => [
-      ["Mailbox/get", {
-        accountId, ids: null,
-        properties: ["id", "name", "parentId", "role", "totalEmails", "unreadEmails"],
-      }, "m"],
-    ]);
-    const mailboxes = (results.get("m") as GetResponse<JmapMailboxObject>).list;
-    const byId = new Map(mailboxes.map(mailbox => [mailbox.id, mailbox]));
-    const path = (mailbox: JmapMailboxObject): string => {
-      const names = [mailbox.name];
-      const visited = new Set([mailbox.id]);
-      for (let parent = mailbox.parentId; parent !== null;) {
-        const next = byId.get(parent);
-        if (next === undefined || visited.has(next.id)) break;
-        visited.add(next.id);
-        names.unshift(next.name);
-        parent = next.parentId;
-      }
-      return names.join("/");
-    };
-    const folders = mailboxes.map(mailbox => ({
-      id: mailbox.id,
-      name: mailbox.name,
-      path: path(mailbox),
-      role: mailbox.role,
-      parentId: mailbox.parentId,
-      totalEmails: mailbox.totalEmails ?? 0,
-      unreadEmails: mailbox.unreadEmails ?? 0,
-    })).toSorted((a, b) => a.path.localeCompare(b.path));
+    const all = await readFolders(this.context.connection);
+    const folders = all.map(folder => ({ ...folder, path: folderNames(all, folder).join("/") })).toSorted((a, b) => a.path.localeCompare(b.path));
     await this.context.observe({
       title: "List Fastmail folders",
       description: `Read the ${folders.length} folders of the connected Fastmail mailbox.`,
