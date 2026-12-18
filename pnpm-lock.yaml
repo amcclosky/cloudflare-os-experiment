@@ -147,6 +147,43 @@ importers:
         specifier: 'catalog:'
         version: 4.167.0(@cloudflare/workers-types@5.20261210.1)(@types/node@26.1.0)(vitest@5.1.2)
 
+  packages/gatekeeper-fastmail:
+    dependencies:
+      '@gadgets/gatekeeper-kit':
+        specifier: link:../../cloudflare-os/packages/gatekeeper-kit
+        version: link:../../cloudflare-os/packages/gatekeeper-kit
+      '@gadgets/workshop-shared':
+        specifier: link:../../cloudflare-os/packages/workshop-shared
+        version: link:../../cloudflare-os/packages/workshop-shared
+      capnweb:
+        specifier: 'catalog:'
+        version: 0.13.1
+      capnweb-validate:
+        specifier: 'catalog:'
+        version: 0.3.2(capnweb@0.13.1)(esbuild@0.28.2)(rolldown@1.2.2)(rollup@4.62.4)(vite@7.3.6(@types/node@26.1.0)(lightningcss@1.33.0))
+    devDependencies:
+      '@cloudflare/vitest-plugin':
+        specifier: 'catalog:'
+        version: 1.9.1(@types/node@26.1.0)(vitest@5.1.2)
+      '@gadgets/scripts':
+        specifier: link:../../cloudflare-os/scripts
+        version: link:../../cloudflare-os/scripts
+      '@types/node':
+        specifier: 26.1.0
+        version: 26.1.0
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vite:
+        specifier: 'catalog:'
+        version: 7.3.6(@types/node@26.1.0)(lightningcss@1.33.0)
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.2(@types/node@26.1.0)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2)(vite@7.3.6(@types/node@26.1.0)(lightningcss@1.33.0))
+      wrangler:
+        specifier: 'catalog:'
+        version: 4.167.0(@cloudflare/workers-types@5.20261210.1)(@types/node@26.1.0)(vitest@5.1.2)
+
 packages:
 
   '@babel/code-frame@7.29.7':
