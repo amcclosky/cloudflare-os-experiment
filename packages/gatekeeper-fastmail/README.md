@@ -1,8 +1,9 @@
 # Fastmail Gatekeeper
 
-A read-only Fastmail mailbox for agents and Gadgets, over JMAP. **Scaffold, not usable yet:** the
-agent API (`src/types.d.ts`) is a draft for review, and connecting, sessions and observer checks
-refuse until they are built. `cf-os` does not deploy this package; it is wired in like
+A read-only Fastmail mailbox for agents and Gadgets, over JMAP. **Not usable yet:** connecting
+works, but the agent API (`src/types.d.ts`) is a draft for review, and sessions and observer checks
+refuse until they are built. The vendor lists no resources until then, so the Workshop doesn't
+offer Fastmail. `cf-os` does not deploy this package; it is wired in like
 `packages/custom-gatekeeper` once it works.
 
 ## Resources
@@ -30,8 +31,22 @@ to itself today to be shared first.
 
 The user creates a JMAP API token in Fastmail (Settings → Privacy & Security → Manage API tokens)
 and pastes it into a connect form, following the kit's "A pasted key instead of OAuth" recipe in
-`gatekeeper-kit/USAGE.md`. Nothing is registered with Fastmail, so the Worker takes no secrets or
-vars. API tokens are not offered on Fastmail's Basic plan. OAuth is deferred: Fastmail refuses an
+`gatekeeper-kit/USAGE.md`. API tokens are not offered on Fastmail's Basic plan.
+
+- The connect link (`<BASE_URL>/<account>/<nonce>`) opens the form once. The form posts to
+  `<BASE_URL>/<account>/token`, from the deployment's own origin only.
+- The token is checked by reading Fastmail's JMAP session with it before the attempt is spent. A
+  token Fastmail refuses, or one without the Email scope (no `urn:ietf:params:jmap:mail`), shows
+  the form again with why; an outage shows an error and leaves the form usable.
+- A connection pins the token's primary mail account. A reconnect must paste a token for that same
+  account, and its token is staged until the Workshop calls `commitReconnect()`.
+- The token's capabilities are the connection's grant. Tokens don't expire, and Fastmail has no
+  API to revoke one, so disconnecting forgets the token but it keeps working until the user
+  deletes it in Fastmail.
+- A first connect left unfinished for the kit's connect timeout deletes its account.
+
+Nothing is registered with Fastmail, so the Worker takes no secrets. Its only var, `BASE_URL`, is
+the Worker's public base URL, which the deploy sets. OAuth is deferred: Fastmail refuses an
 unregistered `https` redirect URI, so it needs a client ID Fastmail registers by email.
 
 ## Observers

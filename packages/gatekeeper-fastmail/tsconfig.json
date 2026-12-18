@@ -7,12 +7,12 @@
     "moduleResolution": "bundler",
     "types": ["./worker-configuration.d.ts"],
     // TypeScript 7 requires this explicitly once outDir is set (TS5011).
-    "rootDir": "./src",
+    "rootDir": ".",
     "outDir": "./dist",
     "declaration": true,
     "sourceMap": true,
     "noEmit": false
   },
-  "include": ["src"],
+  "include": ["src", "__tests__/**/*.ts"],
   "exclude": ["dist", "node_modules", ".wrangler"]
 }

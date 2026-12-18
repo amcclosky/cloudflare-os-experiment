@@ -11,7 +11,7 @@
   "migrations": [
     {
       "tag": "v0",
-      "new_sqlite_classes": ["FastmailMailboxGatekeeper"]
+      "new_sqlite_classes": ["FastmailAccount", "FastmailMailboxGatekeeper"]
     }
   ],
   "observability": {

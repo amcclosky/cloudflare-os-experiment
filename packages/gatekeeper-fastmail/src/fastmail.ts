@@ -1,8 +1,10 @@
-// The Fastmail gatekeeper's Worker classes. Scaffold: descriptions and resource URLs are real;
-// connecting, sessions and observer checks are not built yet and refuse, so nothing can read mail
-// or admit an observer before the reviewed implementation lands.
+// The Fastmail gatekeeper's Worker classes. Connecting with a pasted API token works; sessions,
+// the configurator and observer checks are not built yet and refuse, so nothing can read mail or
+// admit an observer before they land. The vendor lists no resources until then, which keeps
+// Fastmail out of the Workshop's connectors.
 
 import { DurableObject, RpcStub, WorkerEntrypoint } from "cloudflare:workers";
+import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import type {
   AccountDescription,
@@ -28,6 +30,8 @@ import {
   parseMailboxUrl,
   type MailboxTarget,
 } from "./resources.js";
+import type { AccountProps } from "./account.js";
+import { connectUrl } from "./connect.js";
 
 const NOT_BUILT = "Fastmail connections are not available yet.";
 
@@ -44,7 +48,7 @@ export function describeFastmailVendor(): VendorDescription {
 }
 
 /** Props a mailbox binding's Durable Object class is created with. */
-export type MailboxProps = MailboxTarget;
+export type MailboxProps = MailboxTarget & AccountProps;
 
 @validateRpc()
 export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, MailboxProps>
@@ -112,9 +116,20 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
 }
 
 @validateRpc()
-export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env> implements GatekeeperUser {
+export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
+  implements GatekeeperUser {
+  #account() {
+    const { FastmailAccount } = this.ctx.exports;
+    return FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId));
+  }
+
   async describe(): Promise<AccountDescription> {
-    return { displayName: "Fastmail", avatar: FASTMAIL_ICON };
+    const identity = await this.#account().getIdentity();
+    return {
+      displayName: identity?.username ?? "Fastmail",
+      uniqueName: identity?.username,
+      avatar: FASTMAIL_ICON,
+    };
   }
 
   async getSupportedResources(): Promise<SupportedResource[]> {
@@ -127,7 +142,9 @@ export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env> implements Ga
   }> {
     const target = parseMailboxUrl(url);
     return {
-      class: this.ctx.exports.FastmailMailboxGatekeeper({ props: target }),
+      class: this.ctx.exports.FastmailMailboxGatekeeper({
+        props: { ...target, userObjectId: this.ctx.props.userObjectId },
+      }),
       resource: MAILBOX_RESOURCE,
     };
   }
@@ -136,29 +153,33 @@ export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env> implements Ga
     throw new Error(NOT_BUILT);
   }
 
-  ensureResources(_resourceTypeIds: string[]): Promise<{ url?: string }> {
-    throw new Error(NOT_BUILT);
+  /** The token's scopes are its grant, and a connected token always reaches mail. */
+  async ensureResources(_resourceTypeIds: string[]): Promise<{ url?: string }> {
+    return {};
   }
 
-  revoke(): Promise<void> {
-    throw new Error(NOT_BUILT);
+  async revoke(): Promise<void> {
+    await this.#account().revoke();
   }
 
-  reconnect(): Promise<{ url: string }> {
-    throw new Error(NOT_BUILT);
+  async reconnect(): Promise<{ url: string }> {
+    const linkNonce = generateNonce();
+    await this.#account().prepareReconnect(linkNonce);
+    return { url: connectUrl(this.env, this.ctx.props.userObjectId, linkNonce) };
   }
 
-  commitReconnect(_stageId: string): Promise<void> {
-    throw new Error(NOT_BUILT);
+  async commitReconnect(stageId: string): Promise<void> {
+    await this.#account().commitReconnect(stageId);
   }
 
-  getAuthenticatedEmail(): Promise<string | null> {
-    throw new Error(NOT_BUILT);
+  /** Fastmail is not offered as a sign-in identity provider. */
+  async getAuthenticatedEmail(): Promise<string | null> {
+    return null;
   }
 
   @skipRpcValidation()
   async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
-    return this.ctx.exports.FastmailVerifier({});
+    return this.ctx.exports.FastmailVerifier({ props: { userObjectId: this.ctx.props.userObjectId } });
   }
 }
 
@@ -168,9 +189,13 @@ export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env> implements Ga
  * never any account merely shared with them, since JMAP shares folder by folder.
  */
 @validateRpc()
-export class FastmailVerifier extends WorkerEntrypoint<Cloudflare.Env> implements GatekeeperUserVerifier {
-  getPrimaryMailAccountId(): Promise<string> {
-    throw new Error(NOT_BUILT);
+export class FastmailVerifier extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
+  implements GatekeeperUserVerifier {
+  /** Asked live with the observer's own token; throws when that can't be answered. */
+  async getPrimaryMailAccountId(): Promise<string> {
+    const { FastmailAccount } = this.ctx.exports;
+    return FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId))
+      .getPrimaryMailAccountId();
   }
 }
 
@@ -180,11 +205,15 @@ export class GatekeeperVendor extends WorkerEntrypoint<Cloudflare.Env> {
     return describeFastmailVendor();
   }
 
-  connectAccount(
-    _callback: Fetcher<GatekeeperConnectCallback>,
+  async connectAccount(
+    callback: Fetcher<GatekeeperConnectCallback>,
     _options?: GatekeeperConnectOptions,
   ): Promise<{ url: string }> {
-    throw new Error(NOT_BUILT);
+    const { FastmailAccount } = this.ctx.exports;
+    const id = FastmailAccount.newUniqueId();
+    const linkNonce = generateNonce();
+    await FastmailAccount.get(id).setCallback(callback, linkNonce);
+    return { url: connectUrl(this.env, id.toString(), linkNonce) };
   }
 
   /** Empty until connecting works, which hides Fastmail from the Workshop's connectors. */
