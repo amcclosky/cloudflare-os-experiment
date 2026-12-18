@@ -1,10 +1,18 @@
 // Test worker for the workerd suite. Re-exports the production entrypoints and adds what stands in
-// for the Workshop: `TestCallback`, the connect callback, and `TestHooks`, which hands an account
-// that callback as `connectAccount()` does (a `ctx.exports` entrypoint can only be minted in-worker).
+// for the Workshop: `TestCallback`, the connect callback, and `TestHooks`, which reaches accounts
+// and the gatekeeper as the Workshop and the overseer do.
+//
+// `TestHooks` is a Durable Object because a gatekeeper class from `ctx.exports.X({props})` is only
+// reachable through `ctx.facets`, as the overseer instantiates one. A stub to a facet, or to a
+// session it mints, can't be handed to the test, so TestHooks runs each scenario itself -- a chain
+// of calls on a session -- and returns the result as plain data.
 
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import type { ConnectHandoff, GatekeeperConnectCallback } from "@gadgets/workshop-shared/gatekeeper";
+import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
+import type {
+  ConnectHandoff, GatekeeperConnectCallback, ObservationDescription,
+} from "@gadgets/workshop-shared/gatekeeper";
 import type { AccountProps, FastmailAccount } from "../src/account.js";
+import { FastmailMailboxGatekeeper, FastmailVerifier, type MailboxProps } from "../src/fastmail.js";
 
 export { default } from "../src/index.js";
 // Named, not `export *`: the pool discovers `ctx.exports` by statically analyzing this entry file
@@ -17,12 +25,25 @@ export {
   GatekeeperVendor,
 } from "../src/index.js";
 
-/** How many first connects each account has completed with the Workshop. */
+/** The binding, as the overseer runs it: a facet. */
+export class TestGatekeeper extends FastmailMailboxGatekeeper {}
+
+/**
+ * The verifier entrypoint, reachable for tests: under the capnweb-validate vite plugin a decorated
+ * `WorkerEntrypoint` is not registered in `ctx.exports`, and an undecorated subclass is.
+ */
+export class TestVerifier extends FastmailVerifier {}
+
+/** How many first connects each account completed, and how often it reported its token dead. */
 const completions = new Map<string, number>();
+const expiredNotices = new Map<string, number>();
 
 /** The Workshop's connect callback. A reconnect's handoff carries its stage id as the ticket. */
 export class TestCallback extends WorkerEntrypoint<Cloudflare.Env, AccountProps> {
-  async credentialsExpired(): Promise<void> {}
+  async credentialsExpired(): Promise<void> {
+    const id = this.ctx.props.userObjectId;
+    expiredNotices.set(id, (expiredNotices.get(id) ?? 0) + 1);
+  }
 
   async reconnectComplete(stageId: string): Promise<ConnectHandoff> {
     return { targetOrigin: "http://localhost:8787", ticket: `stage:${stageId}` };
@@ -35,10 +56,16 @@ export class TestCallback extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
   }
 }
 
-type TestExports = {
-  TestCallback(options: { props: AccountProps }): Fetcher<GatekeeperConnectCallback>;
-  FastmailAccount: DurableObjectNamespace<FastmailAccount>;
-};
+/** An approval queue that records the observations it is asked to authorize, and refuses on demand. */
+class RecordingQueue extends RpcTarget {
+  readonly observations: ObservationDescription[] = [];
+  refuse = false;
+
+  async authorizeObservation(description: ObservationDescription): Promise<void> {
+    this.observations.push(description);
+    if (this.refuse) throw new Error("The approval queue refused this observation.");
+  }
+}
 
 /** A call's result as plain data: an expected rejection crossing RPC also reports as unhandled. */
 export type Outcome<T> = { ok: T } | { error: string };
@@ -51,16 +78,102 @@ async function outcome<T>(fn: () => Promise<T>): Promise<Outcome<T>> {
   }
 }
 
+/**
+ * One step of a scenario, applied to the previous step's result: a method name and its arguments,
+ * a property name with a leading dot (`[".email"]`), or an array index (`[0]`). Properties are
+ * marked because every RPC stub looks callable.
+ */
+export type Step = [string | number, ...unknown[]];
+
+/** A result as plain data: capabilities dropped, bytes as text. */
+function plain(value: unknown): unknown {
+  if (value instanceof ArrayBuffer) return { bytes: new TextDecoder().decode(value) };
+  return JSON.parse(JSON.stringify(value ?? null)) as unknown;
+}
+
+type TestExports = {
+  TestGatekeeper(options: { props: MailboxProps }): DurableObjectClass;
+  TestVerifier(options: { props: AccountProps }): Fetcher;
+  TestCallback(options: { props: AccountProps }): Fetcher<GatekeeperConnectCallback>;
+  FastmailAccount: DurableObjectNamespace<FastmailAccount>;
+};
+
+type Callable = Record<string, unknown> & Partial<Disposable>;
+
+type GatekeeperFacet = {
+  startSession(queue: RecordingQueue): Promise<Callable>;
+  verifyObserverAccess(observers: { id: string; verifier: Fetcher }[], subresources: string[]):
+    Promise<{ allowedObserverIds: string[] }>;
+};
+
 export class TestHooks extends DurableObject<Cloudflare.Env> {
+  readonly #queues = new Map<string, RecordingQueue>();
+
+  get #exports(): TestExports {
+    return this.ctx.exports as unknown as TestExports;
+  }
+
   #account(userObjectId: string) {
-    const { FastmailAccount } = this.ctx.exports as unknown as TestExports;
+    const { FastmailAccount } = this.#exports;
     return FastmailAccount.get(FastmailAccount.idFromString(userObjectId));
+  }
+
+  /** The binding named `facetName`, made with `props` on first use, storage and all. */
+  #gatekeeper(facetName: string, props: MailboxProps): GatekeeperFacet {
+    return this.ctx.facets.get(facetName, () => ({
+      class: this.#exports.TestGatekeeper({ props }),
+    })) as unknown as GatekeeperFacet;
+  }
+
+  #queue(facetName: string): RecordingQueue {
+    let queue = this.#queues.get(facetName);
+    if (!queue) this.#queues.set(facetName, queue = new RecordingQueue());
+    return queue;
+  }
+
+  /** Opens a session on the binding, runs `steps` on it, and returns the last result. */
+  async run(facetName: string, props: MailboxProps, steps: Step[]): Promise<Outcome<unknown>> {
+    return await outcome(async () => {
+      const session = await this.#gatekeeper(facetName, props).startSession(this.#queue(facetName));
+      try {
+        let current: unknown = session;
+        for (const [name, ...args] of steps) {
+          const target = current as Record<string | number, unknown>;
+          current = typeof name === "number" ? target[name]
+            : name.startsWith(".") ? await target[name.slice(1)]
+              : await (target[name] as (...rest: unknown[]) => Promise<unknown>)(...args);
+        }
+        return plain(current);
+      } finally {
+        session[Symbol.dispose]?.();
+      }
+    });
+  }
+
+  /** The observations the binding's queue was asked to authorize. */
+  observations(facetName: string): ObservationDescription[] {
+    return this.#queue(facetName).observations;
+  }
+
+  refuseObservations(facetName: string, refuse: boolean): void {
+    this.#queue(facetName).refuse = refuse;
+  }
+
+  /** `verifyObserverAccess` with each observer's verifier minted for its account. */
+  async verifyObserverAccess(
+    facetName: string, props: MailboxProps,
+    observers: Array<{ id: string; userObjectId: string }>, subresources: string[],
+  ): Promise<Outcome<{ allowedObserverIds: string[] }>> {
+    return await outcome(() => this.#gatekeeper(facetName, props).verifyObserverAccess(
+      observers.map(({ id, userObjectId }) => ({
+        id, verifier: this.#exports.TestVerifier({ props: { userObjectId } }),
+      })),
+      subresources));
   }
 
   /** Arms a first connect of `userObjectId`, as `GatekeeperVendor.connectAccount()` does. */
   async installCallback(userObjectId: string, linkNonce: string): Promise<void> {
-    const exports = this.ctx.exports as unknown as TestExports;
-    const callback = exports.TestCallback({ props: { userObjectId } });
+    const callback = this.#exports.TestCallback({ props: { userObjectId } });
     await this.#account(userObjectId).setCallback(callback, linkNonce);
   }
 
@@ -74,5 +187,9 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
 
   completions(userObjectId: string): number {
     return completions.get(userObjectId) ?? 0;
+  }
+
+  expiredNotices(userObjectId: string): number {
+    return expiredNotices.get(userObjectId) ?? 0;
   }
 }

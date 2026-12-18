@@ -1,9 +1,9 @@
 # Fastmail Gatekeeper
 
-A read-only Fastmail mailbox for agents and Gadgets, over JMAP. **Not usable yet:** connecting
-works, but the agent API (`src/types.d.ts`) is a draft for review, and sessions and observer checks
-refuse until they are built. The vendor lists no resources until then, so the Workshop doesn't
-offer Fastmail. `cf-os` does not deploy this package; it is wired in like
+A read-only Fastmail mailbox for agents and Gadgets, over JMAP. **Not offered yet:** connecting,
+the mailbox session and observer checks work, but the resource configurator isn't built, so the
+vendor lists no resources and the Workshop doesn't offer Fastmail. The agent API
+(`src/types.d.ts`) is still a draft for review. `cf-os` does not deploy this package; it is wired in like
 `packages/custom-gatekeeper` once it works.
 
 ## Resources
@@ -24,8 +24,14 @@ has this form is not yet checked against a real account.
 A whole-mailbox connection gets `FastmailMailboxSession`; a folder connection gets
 `FastmailScopedSession`, which has no folder listing and sees only the folder itself, not the
 folders inside it. Both follow Gmail's defaults: searches leave out Junk and Trash unless asked for
-by folder, and attachments offer `readPdf()`, which needs the PDF reader Google's gatekeeper keeps
-to itself today to be shared first.
+by folder, and a date alone means midnight UTC. A folder is resolved from its path the first time
+a binding is used and kept by ID, so renaming or moving it in Fastmail keeps the binding on it.
+Every read is a live JMAP request; nothing is cached. `readPdf()` throws until the PDF reader
+Google's gatekeeper keeps to itself today is shared.
+
+Every JMAP URL the session names (`apiUrl`, `downloadUrl`) must be HTTPS on a Fastmail host, since
+the token goes with each request. A token Fastmail refuses during a read is treated as dead: the
+Workshop is told once, and reads ask for a reconnect until one lands.
 
 ## Connecting
 
@@ -53,8 +59,9 @@ unregistered `https` redirect URI, so it needs a client ID Fastmail registers by
 
 Every read reports `account/<jmapAccountId>`. The mailbox is private to that Fastmail account, so
 `verifyObserverAccess()` admits only an observer whose own connection's *primary* mail account is
-the same ID, and refuses any other ID. Reaching the account as one shared with the observer does
-not count, since JMAP shares folder by folder; binding a folder of a shared account is refused. Until that check is built it throws, so nothing is admitted.
+the same ID, asked live with the observer's own token, and refuses any other ID. Reaching the
+account as one shared with the observer does not count, since JMAP shares folder by folder. An
+observer whose account can't be read (an outage, a dead token) makes the check throw, never deny.
 `getHistoricalSubresources()` returns `[]` and `addObserver()`/`removeObserver()` are no-ops, as
 upstream's contract for new gatekeepers asks.
 

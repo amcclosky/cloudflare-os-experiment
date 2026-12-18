@@ -1,4 +1,6 @@
-// Fastmail's JMAP session: what a token can reach, read with that token alone.
+// Fastmail's JMAP API: the session a token opens, method calls, and blob downloads.
+
+import { readBytesCapped, readTextCapped } from "@gadgets/gatekeeper-kit/response-body";
 
 /** Fastmail's JMAP session resource (https://www.fastmail.com/dev/). */
 export const JMAP_SESSION_URL = "https://api.fastmail.com/jmap/session";
@@ -27,6 +29,21 @@ export class JmapNoMailError extends Error {
   }
 }
 
+/** Fastmail's server refused a request or a method call in it; `type` is JMAP's error type. */
+export class JmapError extends Error {
+  readonly type: string;
+
+  /**
+   * @param type JMAP's error type, such as `invalidArguments`, or `http-<status>`.
+   * @param message What failed, with nothing from the request in it.
+   */
+  constructor(type: string, message: string) {
+    super(message);
+    this.name = "JmapError";
+    this.type = type;
+  }
+}
+
 /** The mailbox a token reaches, as its JMAP session describes it. */
 export type JmapMailbox = {
   /** The token's own mail account, `primaryAccounts[MAIL_CAPABILITY]`: what a connection pins. */
@@ -37,10 +54,19 @@ export type JmapMailbox = {
   capabilities: string[];
   /** Whether Fastmail reports the mail account as read only. */
   isReadOnly: boolean;
+  /** Where method calls go. Always on a Fastmail host (see `fastmailUrl`). */
+  apiUrl: string;
+  /** The RFC 6570 template blobs are downloaded from. Always on a Fastmail host. */
+  downloadUrl: string;
 };
+
+/** Where a token is sent: the session's own endpoints, and the account they serve. */
+export type JmapEndpoint = Pick<JmapMailbox, "accountId" | "apiUrl" | "downloadUrl"> & { token: string };
 
 type SessionResponse = {
   username?: unknown;
+  apiUrl?: unknown;
+  downloadUrl?: unknown;
   capabilities?: unknown;
   primaryAccounts?: Record<string, unknown>;
   accounts?: Record<string, { isReadOnly?: unknown } | undefined>;
@@ -80,5 +106,114 @@ export async function readJmapMailbox(token: string): Promise<JmapMailbox> {
     username: session.username,
     capabilities,
     isReadOnly: session.accounts?.[accountId]?.isReadOnly === true,
+    apiUrl: fastmailUrl(session.apiUrl, FASTMAIL_API_HOST, "API"),
+    downloadUrl: fastmailUrl(session.downloadUrl, FASTMAIL_CONTENT_HOST, "download"),
   };
+}
+
+// Fastmail serves its API from `api.fastmail.com` or a data centre's own host under it (such as
+// `phl.api.fastmail.com`), and blobs from `fastmailusercontent.com` or a host under it.
+const FASTMAIL_API_HOST = /^(?:[a-z0-9-]+\.)*fastmail\.com$/;
+const FASTMAIL_CONTENT_HOST = /^(?:[a-z0-9-]+\.)*fastmailusercontent\.com$/;
+
+/**
+ * A URL the session names, checked to be Fastmail's own over HTTPS, since the token goes with
+ * every request to it.
+ */
+function fastmailUrl(value: unknown, host: RegExp, what: string): string {
+  // A template's `{…}` variables are not valid in a URL until expanded, so check one with them
+  // filled in.
+  const filled = typeof value === "string" ? value.replace(/\{[a-zA-Z]+\}/g, "x") : "";
+  let url: URL;
+  try {
+    url = new URL(filled);
+  } catch {
+    throw new Error(`Fastmail's JMAP session named no ${what} URL.`);
+  }
+  if (url.protocol !== "https:" || !host.test(url.hostname) || url.username || url.password) {
+    throw new Error(`Fastmail's JMAP session named a ${what} URL that isn't Fastmail's.`);
+  }
+  return value as string;
+}
+
+/** One JMAP method call: its name, arguments, and the id its response comes back under. */
+export type JmapCall = [name: string, args: Record<string, unknown>, callId: string];
+
+/** The capabilities every mail request uses. */
+const MAIL_USING = ["urn:ietf:params:jmap:core", MAIL_CAPABILITY];
+
+/** Largest JMAP response read: a page of messages with their summaries, or one large body. */
+const MAX_API_RESPONSE_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Makes one JMAP request.
+ * @param endpoint Where to send it, and the token.
+ * @param calls Its method calls; each names its account itself.
+ * @param using Capabilities beyond core and mail it needs.
+ * @returns Each call's arguments by call id.
+ * @throws `JmapTokenRefusedError` on 401, and `JmapError` for any refused request or method call.
+ */
+export async function jmapRequest(
+  endpoint: JmapEndpoint, calls: JmapCall[], using: string[] = [],
+): Promise<Map<string, Record<string, unknown>>> {
+  const response = await fetch(endpoint.apiUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${endpoint.token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ using: [...MAIL_USING, ...using], methodCalls: calls }),
+    // Never follow a redirect with the token; a 3xx fails below.
+    redirect: "manual",
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (response.status === 401) throw new JmapTokenRefusedError();
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new JmapError(`http-${response.status}`, `Fastmail's JMAP API answered ${response.status}.`);
+  }
+  const body = JSON.parse(await readTextCapped(response, MAX_API_RESPONSE_BYTES)) as {
+    methodResponses?: [string, Record<string, unknown>, string][];
+  };
+  const results = new Map<string, Record<string, unknown>>();
+  for (const [name, args, callId] of body.methodResponses ?? []) {
+    if (name === "error") {
+      const type = typeof args.type === "string" ? args.type : "serverFail";
+      throw new JmapError(type, `Fastmail refused a request (${type}).`);
+    }
+    results.set(callId, args);
+  }
+  for (const [name, , callId] of calls) {
+    if (!results.has(callId)) throw new JmapError("serverFail", `Fastmail did not answer ${name}.`);
+  }
+  return results;
+}
+
+/**
+ * Downloads a blob of the endpoint's account.
+ * @param endpoint Where to send it, and the token.
+ * @param blob The blob's id, and the type and name it is served with.
+ * @param maxBytes The most to read; a larger blob throws `ResponseTooLargeError`.
+ * @returns Its bytes.
+ */
+export async function jmapDownload(
+  endpoint: JmapEndpoint, blob: { blobId: string; type: string; name: string }, maxBytes: number,
+): Promise<Uint8Array> {
+  const values: Record<string, string> = {
+    accountId: endpoint.accountId, blobId: blob.blobId, type: blob.type, name: blob.name,
+  };
+  const url = endpoint.downloadUrl.replace(/\{([a-zA-Z]+)\}/g,
+    (_, name: string) => encodeURIComponent(values[name] ?? ""));
+  const response = await fetch(url, {
+    headers: { Authorization: `Bearer ${endpoint.token}` },
+    redirect: "manual",
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (response.status === 401) throw new JmapTokenRefusedError();
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new JmapError(`http-${response.status}`, `Fastmail's download answered ${response.status}.`);
+  }
+  return await readBytesCapped(response, maxBytes);
 }

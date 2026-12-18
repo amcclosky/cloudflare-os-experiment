@@ -14,8 +14,13 @@ import { CONNECT_TIMEOUT_MS } from "@gadgets/gatekeeper-kit/connect-nonce";
 import {
   commitStagedCredentials, discardStagedCredentials, stageCredentials,
 } from "@gadgets/gatekeeper-kit/credential-stage";
-import { clearCredentialExpiryLatch } from "@gadgets/gatekeeper-kit/credential-expiry";
-import { CredentialCoordinator, isConnectionSuperseded } from "@gadgets/gatekeeper-kit/credentials";
+import {
+  clearCredentialExpiryLatch, notifyCredentialsExpiredOnce,
+} from "@gadgets/gatekeeper-kit/credential-expiry";
+import {
+  CredentialCoordinator, CredentialsExpiredError, isConnectionSuperseded, isCredentialsExpired,
+  type CredentialsWithIdentity, type RejectionVerdict,
+} from "@gadgets/gatekeeper-kit/credentials";
 import {
   JmapNoMailError, JmapTokenRefusedError, readJmapMailbox, type JmapMailbox,
 } from "./jmap.js";
@@ -39,14 +44,23 @@ export type TokenSubmission = { handoff: ConnectHandoff } | { retry: string } | 
 export type AccountProps = { userObjectId: string };
 
 const CALLBACK_KEY = "callback";
+const VENDOR_ID = "fastmail";
+
+/** What a read is told once Fastmail has refused the stored token. */
+export const RECONNECT_MESSAGE =
+  "Fastmail no longer accepts this connection's API token. Reconnect Fastmail with a new token.";
 
 export class FastmailAccount extends DurableObject<Cloudflare.Env> {
   // A token is not refreshed and does not expire: it works until the user deletes it.
   readonly #creds = new CredentialCoordinator<StoredToken>(this.ctx.storage.kv, {
     // The token's capabilities are its grant, so a reconnect with other scopes repartitions caches.
     authority: token => token.capabilities.join(" "),
-    vendorId: "fastmail",
+    vendorId: VENDOR_ID,
   });
+
+  /** Tells the Workshop, once, that the token stopped working and the user must reconnect. */
+  readonly #notifyExpired = () => notifyCredentialsExpiredOnce(this.ctx.storage.kv,
+    this.ctx.storage.kv.get<Fetcher<GatekeeperConnectCallback>>(CALLBACK_KEY), VENDOR_ID);
 
   /** Arms a first connect for the Workshop's `callback`. Abandoned, it deletes itself. */
   async setCallback(callback: Fetcher<GatekeeperConnectCallback>, linkNonce: string): Promise<void> {
@@ -153,6 +167,31 @@ export class FastmailAccount extends DurableObject<Cloudflare.Env> {
       throw new Error("This Fastmail connection changed while it was being reconnected. Start again.",
         { cause: error });
     }
+  }
+
+  /**
+   * The token a binding reads with, for the kit's `CredentialSource`. A token is never refreshed,
+   * so this serves the stored one until Fastmail refuses it.
+   * @throws `CredentialsExpiredError` once a refusal was reported, until a reconnect.
+   */
+  async getCredentials(): Promise<CredentialsWithIdentity<StoredToken>> {
+    try {
+      return await this.#creds.snapshot(async current => current, { notify: this.#notifyExpired });
+    } catch (error) {
+      // The kit's own message doesn't say what to do; this one does, and keeps the expiry mark.
+      if (isCredentialsExpired(error) && this.#creds.stored() !== undefined) {
+        throw new CredentialsExpiredError(RECONNECT_MESSAGE, { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * A binding saw Fastmail refuse the token `identity` names. A token has nothing to refresh, so
+   * the refusal is its death: the Workshop is told to have the user reconnect.
+   */
+  async reportCredentialsRejected(identity: string): Promise<RejectionVerdict> {
+    return await this.#creds.adjudicateRejection(identity, { notify: this.#notifyExpired });
   }
 
   /** Who the connection is, for the Workshop's account list. Nothing secret. */

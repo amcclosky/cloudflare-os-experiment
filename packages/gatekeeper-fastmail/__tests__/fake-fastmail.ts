@@ -1,0 +1,284 @@
+// Fastmail, faked at the `fetch` boundary for the workerd suite. Installed with `vi.stubGlobal`,
+// which reaches the gatekeeper because the tests, TestHooks and the Durable Objects all run in one
+// isolate. The JMAP session answers for the tokens a test registers and refuses every other one
+// with 401, as Fastmail does. The API runs the method calls this gatekeeper makes, back-references
+// included, against an in-memory mailbox per account; anything else fails the test.
+
+import { vi } from "vitest";
+
+export const MAIL = "urn:ietf:params:jmap:mail";
+export const SUBMISSION = "urn:ietf:params:jmap:submission";
+
+export type FakeAccount = { username: string; accountId: string; capabilities?: string[] };
+
+export const ALICE: FakeAccount = { username: "alice@fastmail.com", accountId: "u1alice" };
+export const BOB: FakeAccount = { username: "bob@fastmail.com", accountId: "u2bob" };
+
+export type FakeMailbox = { id: string; name: string; parentId: string | null; role: string | null };
+
+export type FakeAttachment = {
+  partId: string; blobId: string; name: string | null; type: string; size: number;
+  disposition: "attachment" | "inline"; content?: string;
+};
+
+export type FakeEmail = {
+  id: string;
+  threadId: string;
+  mailboxIds: string[];
+  from: string;
+  to?: string[];
+  subject: string;
+  receivedAt: string;
+  keywords?: string[];
+  text?: string;
+  html?: string;
+  headers?: { name: string; value: string }[];
+  attachments?: FakeAttachment[];
+};
+
+export type FakeIdentity = { email: string; name?: string };
+
+type Store = { mailboxes: FakeMailbox[]; emails: FakeEmail[]; identities: FakeIdentity[] };
+
+const API_URL = "https://api.fastmail.com/jmap/api/";
+const DOWNLOAD = "https://www.fastmailusercontent.com/jmap/download/";
+
+/** The folders every fake account starts with. */
+export function standardMailboxes(): FakeMailbox[] {
+  return [
+    { id: "mb-inbox", name: "Inbox", parentId: null, role: "inbox" },
+    { id: "mb-junk", name: "Spam", parentId: null, role: "junk" },
+    { id: "mb-trash", name: "Trash", parentId: null, role: "trash" },
+    { id: "mb-projects", name: "Projects", parentId: null, role: null },
+    { id: "mb-receipts", name: "Receipts", parentId: "mb-projects", role: null },
+  ];
+}
+
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+}
+
+/** Resolves a JSON pointer with `*` over arrays, flattening arrays of arrays (RFC 8620 §3.7). */
+function pointer(value: unknown, path: string): unknown {
+  let current: unknown[] = [value];
+  let flatten = false;
+  for (const token of path.split("/").slice(1)) {
+    if (token === "*") {
+      current = current.flatMap(item => item as unknown[]);
+      flatten = true;
+    } else {
+      current = current.map(item => (item as Record<string, unknown>)[token]);
+    }
+  }
+  return flatten ? current.flat() : current[0];
+}
+
+/** Whether `needle` appears in `haystack`, ignoring case: the fake's stand-in for word search. */
+function words(haystack: string, needle: unknown): boolean {
+  return haystack.toLowerCase().includes(String(needle).toLowerCase());
+}
+
+function address(value: string) {
+  return { name: null, email: value };
+}
+
+export class FakeFastmail {
+  readonly #tokens = new Map<string, FakeAccount>();
+  readonly #stores = new Map<string, Store>();
+  /** While set, every request fails with this status whatever the token. */
+  outage?: number;
+  /** Every API method called, in order, and every download. */
+  readonly calls: string[] = [];
+  /** The filter each Email/query received. */
+  readonly filters: unknown[] = [];
+
+  install(): this {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
+      await this.#handle(new Request(input, init)));
+    return this;
+  }
+
+  /** Fastmail stops accepting `token`, as when the user deletes it. */
+  forget(token: string): void {
+    this.#tokens.delete(token);
+  }
+
+  /** A token Fastmail accepts for `owner`. */
+  token(owner: FakeAccount): string {
+    const token = `fmu1-${owner.accountId}-${crypto.randomUUID()}`;
+    this.#tokens.set(token, owner);
+    return token;
+  }
+
+  /** The mailbox of `owner`, which tests fill in. */
+  store(owner: FakeAccount): Store {
+    let store = this.#stores.get(owner.accountId);
+    if (store === undefined) {
+      store = { mailboxes: standardMailboxes(), emails: [], identities: [] };
+      this.#stores.set(owner.accountId, store);
+    }
+    return store;
+  }
+
+  count(name: string): number {
+    return this.calls.filter(call => call === name).length;
+  }
+
+  async #handle(request: Request): Promise<Response> {
+    if (this.outage !== undefined) return new Response("down", { status: this.outage });
+    const owner = this.#tokens.get(request.headers.get("Authorization")?.replace(/^Bearer /, "") ?? "");
+    if (request.url === "https://api.fastmail.com/jmap/session") {
+      this.calls.push("session");
+      if (owner === undefined) return new Response("Unauthorized", { status: 401 });
+      const capabilities = owner.capabilities ?? ["urn:ietf:params:jmap:core", MAIL];
+      return json({
+        username: owner.username,
+        capabilities: Object.fromEntries(capabilities.map(name => [name, {}])),
+        accounts: { [owner.accountId]: { name: owner.username, isReadOnly: false } },
+        primaryAccounts: capabilities.includes(MAIL) ? { [MAIL]: owner.accountId } : {},
+        apiUrl: API_URL,
+        downloadUrl: `${DOWNLOAD}{accountId}/{blobId}/{name}?type={type}`,
+      });
+    }
+    if (request.url === API_URL && request.method === "POST") {
+      if (owner === undefined) return new Response("Unauthorized", { status: 401 });
+      return json(this.#api(owner, await request.json()));
+    }
+    if (request.url.startsWith(DOWNLOAD)) {
+      if (owner === undefined) return new Response("Unauthorized", { status: 401 });
+      this.calls.push("download");
+      const [accountId, blobId] = new URL(request.url).pathname.split("/").slice(3);
+      const part = this.store(owner).emails.flatMap(email => email.attachments ?? [])
+        .find(attachment => attachment.blobId === blobId);
+      if (accountId !== owner.accountId || part === undefined) return new Response("Not found", { status: 404 });
+      return new Response(part.content ?? "x".repeat(part.size));
+    }
+    throw new Error(`Unexpected request: ${request.method} ${request.url}`);
+  }
+
+  #api(owner: FakeAccount, body: { methodCalls: [string, Record<string, unknown>, string][] }) {
+    const store = this.store(owner);
+    const results = new Map<string, unknown>();
+    const methodResponses: unknown[] = [];
+    for (const [name, rawArgs, callId] of body.methodCalls) {
+      this.calls.push(name);
+      const args: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(rawArgs)) {
+        if (key.startsWith("#")) {
+          const { resultOf, path } = value as { resultOf: string; path: string };
+          args[key.slice(1)] = pointer(results.get(resultOf), path);
+        } else {
+          args[key] = value;
+        }
+      }
+      if (args.accountId !== owner.accountId) {
+        methodResponses.push(["error", { type: "accountNotFound" }, callId]);
+        continue;
+      }
+      const result = this.#method(store, name, args);
+      results.set(callId, result);
+      methodResponses.push([name, result, callId]);
+    }
+    return { methodResponses };
+  }
+
+  #method(store: Store, name: string, args: Record<string, unknown>): unknown {
+    const ids = args.ids as string[] | null | undefined;
+    switch (name) {
+      case "Mailbox/get":
+        return {
+          list: store.mailboxes.filter(mailbox => !ids || ids.includes(mailbox.id)).map(mailbox => ({
+            ...mailbox,
+            totalEmails: store.emails.filter(email => email.mailboxIds.includes(mailbox.id)).length,
+            unreadEmails: store.emails.filter(email =>
+              email.mailboxIds.includes(mailbox.id) && !email.keywords?.includes("$seen")).length,
+          })),
+        };
+      case "Email/query": {
+        this.filters.push(args.filter);
+        let matches = store.emails.filter(email => this.#matches(email, args.filter))
+          .toSorted((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+        if (args.collapseThreads) {
+          const seen = new Set<string>();
+          matches = matches.filter(email => !seen.has(email.threadId) && seen.add(email.threadId));
+        }
+        const position = (args.position as number | undefined) ?? 0;
+        const limit = (args.limit as number | undefined) ?? matches.length;
+        return { ids: matches.slice(position, position + limit).map(email => email.id) };
+      }
+      case "Email/get": {
+        const found = (ids ?? []).flatMap(id => store.emails.find(email => email.id === id) ?? []);
+        return {
+          list: found.map(email => this.#emailObject(email, args.properties as string[])),
+          notFound: (ids ?? []).filter(id => !found.some(email => email.id === id)),
+        };
+      }
+      case "Thread/get":
+        return {
+          list: [...new Set(ids ?? [])].flatMap(id => {
+            const members = store.emails.filter(email => email.threadId === id)
+              .toSorted((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+            return members.length === 0 ? [] : [{ id, emailIds: members.map(email => email.id) }];
+          }),
+        };
+      case "Identity/get":
+        return { list: store.identities.map((identity, index) => ({ id: `id${index}`, ...identity })) };
+      default:
+        throw new Error(`The fake has no ${name}.`);
+    }
+  }
+
+  #matches(email: FakeEmail, filter: unknown): boolean {
+    if (filter === null || filter === undefined) return true;
+    const condition = filter as Record<string, unknown>;
+    if (condition.operator === "AND") {
+      return (condition.conditions as unknown[]).every(inner => this.#matches(email, inner));
+    }
+    return Object.entries(condition).every(([key, value]) => {
+      switch (key) {
+        case "inMailbox": return email.mailboxIds.includes(value as string);
+        case "inMailboxOtherThan": return email.mailboxIds.some(id => !(value as string[]).includes(id));
+        case "after": return email.receivedAt >= (value as string);
+        case "before": return email.receivedAt < (value as string);
+        case "hasKeyword": return email.keywords?.includes(value as string) === true;
+        case "notKeyword": return email.keywords?.includes(value as string) !== true;
+        case "hasAttachment": return (email.attachments?.length ?? 0) > 0 === value;
+        case "from": return words(email.from, value);
+        case "subject": return words(email.subject, value);
+        case "text": return words(`${email.from} ${email.subject} ${email.text ?? ""}`, value);
+        case "body": return words(email.text ?? "", value);
+        default: throw new Error(`The fake can't filter on ${key}.`);
+      }
+    });
+  }
+
+  #emailObject(email: FakeEmail, properties: string[]): Record<string, unknown> {
+    const parts = { text: { partId: "t", type: "text/plain" }, html: { partId: "h", type: "text/html" } };
+    const full: Record<string, unknown> = {
+      id: email.id,
+      threadId: email.threadId,
+      mailboxIds: Object.fromEntries(email.mailboxIds.map(id => [id, true])),
+      from: [address(email.from)],
+      to: (email.to ?? []).map(address),
+      cc: null,
+      replyTo: null,
+      subject: email.subject,
+      receivedAt: email.receivedAt,
+      sentAt: email.receivedAt.replace("Z", "+00:00"),
+      preview: (email.text ?? "").slice(0, 256),
+      size: (email.text ?? "").length + 500,
+      keywords: Object.fromEntries((email.keywords ?? []).map(keyword => [keyword, true])),
+      hasAttachment: (email.attachments?.length ?? 0) > 0,
+      headers: email.headers ?? [{ name: "Subject", value: ` ${email.subject}` }],
+      // As JMAP does, each body list falls back to the other kind when a message has only one.
+      textBody: email.text !== undefined ? [parts.text] : email.html !== undefined ? [parts.html] : [],
+      htmlBody: email.html !== undefined ? [parts.html] : email.text !== undefined ? [parts.text] : [],
+      bodyValues: {
+        ...(email.text !== undefined ? { t: { value: email.text } } : {}),
+        ...(email.html !== undefined ? { h: { value: email.html } } : {}),
+      },
+      attachments: email.attachments ?? [],
+    };
+    return Object.fromEntries(properties.map(property => [property, full[property]]));
+  }
+}

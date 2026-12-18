@@ -44,6 +44,7 @@ export default defineConfig({
         // A class reaches `ctx.exports` as a Durable Object class only when declared here.
         durableObjects: {
           FASTMAIL_ACCOUNT: { className: "FastmailAccount", useSQLite: true },
+          TEST_GATEKEEPER: { className: "TestGatekeeper", useSQLite: true },
           TEST_HOOKS: { className: "TestHooks", useSQLite: true },
         },
         bindings: { BASE_URL: "http://localhost:8787/gatekeeper/fastmail" },

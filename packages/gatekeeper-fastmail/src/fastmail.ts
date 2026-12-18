@@ -1,10 +1,10 @@
-// The Fastmail gatekeeper's Worker classes. Connecting with a pasted API token works; sessions,
-// the configurator and observer checks are not built yet and refuse, so nothing can read mail or
-// admit an observer before they land. The vendor lists no resources until then, which keeps
-// Fastmail out of the Workshop's connectors.
+// The Fastmail gatekeeper's Worker classes. Connecting with a pasted API token, the read-only
+// mailbox session and observer checks work; the resource configurator is not built yet, so the
+// vendor lists no resources, which keeps Fastmail out of the Workshop's connectors until it is.
 
 import { DurableObject, RpcStub, WorkerEntrypoint } from "cloudflare:workers";
 import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
+import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import type {
   AccountDescription,
@@ -27,9 +27,13 @@ import {
   MAILBOX_RESOURCE,
   SUPPORTED_RESOURCES,
   mailboxUrl,
+  parseAccountSubresourceId,
   parseMailboxUrl,
   type MailboxTarget,
 } from "./resources.js";
+import {
+  MailboxContext, MailboxSessionImpl, ScopedSessionImpl, resolveFolderPath,
+} from "./session.js";
 import type { AccountProps } from "./account.js";
 import { connectUrl } from "./connect.js";
 
@@ -49,6 +53,12 @@ export function describeFastmailVendor(): VendorDescription {
 
 /** Props a mailbox binding's Durable Object class is created with. */
 export type MailboxProps = MailboxTarget & AccountProps;
+
+/** Where a folder binding keeps its folder's ID, pinned the first time it is used. */
+const FOLDER_ID_KEY = "folderId";
+
+/** The verifier `verifyObserverAccess()` receives, which `FastmailUser.getVerifier()` minted. */
+type FastmailVerifierApi = GatekeeperUserVerifier & { getPrimaryMailAccountId(): Promise<string> };
 
 @validateRpc()
 export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, MailboxProps>
@@ -80,20 +90,63 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
     return null;
   }
 
-  startSession(_approvalQueue: RpcStub<ApprovalQueue>): Promise<FastmailScopedSession> {
-    throw new Error(NOT_BUILT);
+  async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<FastmailScopedSession> {
+    const queue = approvalQueue.dup();
+    try {
+      const { FastmailAccount } = this.ctx.exports;
+      const context = new MailboxContext({
+        // A fresh stub per read: the session can outlive the call that opened it.
+        account: () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId)),
+        queue,
+        folderId: reader => this.#folderId(reader),
+      });
+      // A folder connection gets no folder listing, as `describe()` types it.
+      return this.ctx.props.folderPath === null
+        ? new MailboxSessionImpl(context)
+        : new ScopedSessionImpl(context);
+    } catch (error) {
+      queue[Symbol.dispose]();
+      throw error;
+    }
   }
 
   /**
-   * Every read reports `account/<jmapAccountId>`, and only an observer whose own connection's
-   * primary mail account is that one may see it (see `accountSubresourceId`). Until that check is built, this
-   * refuses outright: an error, never an empty allow list, so nothing is mistaken for a denial.
+   * The bound folder's stable ID, resolved from its path once and kept, so renaming or moving the
+   * folder in Fastmail keeps the binding on it. Null for a whole-mailbox binding.
    */
-  verifyObserverAccess(
-    _observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
-    _subresources: string[],
+  async #folderId(context: MailboxContext): Promise<string | null> {
+    const { folderPath } = this.ctx.props;
+    if (folderPath === null) return null;
+    const pinned = this.ctx.storage.kv.get<string>(FOLDER_ID_KEY);
+    if (pinned !== undefined) return pinned;
+    const resolved = await resolveFolderPath(context, folderPath);
+    // A concurrent first use resolved the same path; keep whichever landed first.
+    const raced = this.ctx.storage.kv.get<string>(FOLDER_ID_KEY);
+    if (raced !== undefined) return raced;
+    this.ctx.storage.kv.put(FOLDER_ID_KEY, resolved);
+    return resolved;
+  }
+
+  // Each observer is asked, live and with its own token, which account is its own mailbox.
+  readonly #verifyObserverAccess = observerAccessVerifier({
+    hasCollectionAccess: async (verifier: Fetcher<FastmailVerifierApi>, subresources) => {
+      const own = await verifier.getPrimaryMailAccountId();
+      return subresources.map(id => parseAccountSubresourceId(id) === own);
+    },
+  });
+
+  /**
+   * Every read reports `account/<jmapAccountId>`, and only an observer whose own connection's
+   * primary mail account is that one may see it (see `accountSubresourceId`). An observer whose
+   * account can't be read now makes the whole call throw, never a denial.
+   */
+  async verifyObserverAccess(
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
   ): Promise<{ allowedObserverIds: string[] }> {
-    throw new Error(NOT_BUILT);
+    // Refuses any ID this gatekeeper never reports before asking anyone.
+    subresources.forEach(parseAccountSubresourceId);
+    return await this.#verifyObserverAccess(observers, subresources);
   }
 
   /** A new gatekeeper: every read reports its subresources, so there is no legacy history. */
@@ -184,7 +237,7 @@ export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
 }
 
 /**
- * The same-vendor access oracle `verifyObserverAccess()` asks about each observer. It will answer
+ * The same-vendor access oracle `verifyObserverAccess()` asks about each observer. It answers
  * with the observer's own primary mail account (`primaryAccounts["urn:ietf:params:jmap:mail"]`),
  * never any account merely shared with them, since JMAP shares folder by folder.
  */

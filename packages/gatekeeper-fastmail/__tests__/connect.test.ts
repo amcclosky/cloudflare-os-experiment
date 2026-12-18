@@ -1,112 +1,14 @@
 // Connecting a Fastmail account with a pasted API token, driven through the connect pages as a
-// browser would. Fastmail is faked at `fetch`: its JMAP session answers for the tokens the test
-// registers and refuses every other one, as Fastmail does with 401.
+// browser would, with Fastmail faked at `fetch`.
 
-import { SELF, env, runDurableObjectAlarm } from "cloudflare:test";
+import { runDurableObjectAlarm } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CONNECT_FORM_NONCE_FIELD } from "@gadgets/gatekeeper-kit/connect-pages";
-import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
-
-const BASE = "http://localhost:8787/gatekeeper/fastmail";
-const MAIL = "urn:ietf:params:jmap:mail";
-
-type FakeAccount = { username: string; accountId: string; capabilities?: string[] };
-
-const ALICE: FakeAccount = { username: "alice@fastmail.com", accountId: "u1alice" };
-const BOB: FakeAccount = { username: "bob@fastmail.com", accountId: "u2bob" };
-
-class FakeFastmail {
-  readonly #tokens = new Map<string, FakeAccount>();
-  /** While set, the session endpoint fails with this status whatever the token. */
-  outage?: number;
-  sessionReads = 0;
-
-  install(): this {
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const request = new Request(input, init);
-      if (request.url !== "https://api.fastmail.com/jmap/session") {
-        throw new Error(`Unexpected request to ${request.url}`);
-      }
-      this.sessionReads++;
-      if (this.outage !== undefined) return new Response("down", { status: this.outage });
-      const owner = this.#tokens.get(request.headers.get("Authorization")?.replace(/^Bearer /, "") ?? "");
-      if (owner === undefined) return new Response("Unauthorized", { status: 401 });
-      const capabilities = owner.capabilities ?? ["urn:ietf:params:jmap:core", MAIL];
-      return Response.json({
-        username: owner.username,
-        capabilities: Object.fromEntries(capabilities.map(name => [name, {}])),
-        accounts: { [owner.accountId]: { name: owner.username, isReadOnly: false } },
-        primaryAccounts: capabilities.includes(MAIL) ? { [MAIL]: owner.accountId } : {},
-      });
-    });
-    return this;
-  }
-
-  /** Fastmail stops accepting `token`, as when the user deletes it. */
-  forget(token: string): void {
-    this.#tokens.delete(token);
-  }
-
-  /** A token Fastmail accepts for `owner`. */
-  token(owner: FakeAccount): string {
-    const token = `fmu1-${owner.accountId}-${crypto.randomUUID()}`;
-    this.#tokens.set(token, owner);
-    return token;
-  }
-}
+import { ALICE, BOB, FakeFastmail } from "./fake-fastmail";
+import { account, connected, firstConnectLink, hooks, open, reconnectLink, submit } from "./harness";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
-
-function hooks() {
-  return env.TEST_HOOKS.get(env.TEST_HOOKS.idFromName("hooks"));
-}
-
-function account(id: string) {
-  return env.FASTMAIL_ACCOUNT.get(env.FASTMAIL_ACCOUNT.idFromString(id));
-}
-
-/** A connect link for a new account, as `connectAccount()` mints it. */
-async function firstConnectLink(): Promise<{ id: string; link: string }> {
-  const id = env.FASTMAIL_ACCOUNT.newUniqueId().toString();
-  const linkNonce = generateNonce();
-  await hooks().installCallback(id, linkNonce);
-  return { id, link: `${BASE}/${id}/${linkNonce}` };
-}
-
-/** A reconnect link for `id`, as `FastmailUser.reconnect()` mints it. */
-async function reconnectLink(id: string): Promise<string> {
-  const linkNonce = generateNonce();
-  await account(id).prepareReconnect(linkNonce);
-  return `${BASE}/${id}/${linkNonce}`;
-}
-
-/** Opens a connect link, returning the page and the nonce its form carries. */
-async function open(link: string): Promise<{ status: number; html: string; formNonce?: string }> {
-  const response = await SELF.fetch(link);
-  const html = await response.text();
-  const formNonce = new RegExp(`name="${CONNECT_FORM_NONCE_FIELD}" value="([0-9a-f]+)"`).exec(html)?.[1];
-  return { status: response.status, html, formNonce };
-}
-
-/** Posts the form as the browser would, from the deployment's own origin. */
-async function submit(id: string, formNonce: string, token: string, origin = "http://localhost:8787") {
-  const response = await SELF.fetch(`${BASE}/${id}/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: origin },
-    body: new URLSearchParams({ [CONNECT_FORM_NONCE_FIELD]: formNonce, token }),
-  });
-  return { status: response.status, html: await response.text() };
-}
-
-/** Connects a new account to `who` and returns its id. */
-async function connected(fake: FakeFastmail, who: FakeAccount): Promise<string> {
-  const { id, link } = await firstConnectLink();
-  const { formNonce } = await open(link);
-  expect((await submit(id, formNonce!, fake.token(who))).status).toBe(200);
-  return id;
-}
 
 describe("a first connect", () => {
   it("stores a token Fastmail accepts and hands the account to the Workshop once", async () => {
@@ -176,7 +78,7 @@ describe("a first connect", () => {
     const { id, link } = await firstConnectLink();
     const { formNonce } = await open(link);
     expect((await submit(id, formNonce!, fake.token(ALICE), "https://evil.example")).status).toBe(403);
-    expect(fake.sessionReads).toBe(0);
+    expect(fake.calls).toEqual([]);
   });
 
   it("forgets an account whose connect never finished", async () => {
@@ -230,9 +132,9 @@ describe("the verifier oracle", () => {
   it("answers with the account's primary mail account, read live", async () => {
     const fake = new FakeFastmail().install();
     const id = await connected(fake, ALICE);
-    const before = fake.sessionReads;
+    const before = fake.count("session");
     expect(await hooks().primaryMailAccountId(id)).toEqual({ ok: ALICE.accountId });
-    expect(fake.sessionReads).toBe(before + 1);
+    expect(fake.count("session")).toBe(before + 1);
   });
 
   it("throws, never answers, when Fastmail can't say", async () => {
