@@ -34,7 +34,7 @@ const SUMMARY_PROPERTIES = [
   "preview", "size", "keywords", "hasAttachment",
 ];
 
-// ── JMAP shapes, as far as this module reads them ────────────────────
+// -- JMAP shapes, as far as this module reads them --------------------------------------------
 
 type JmapAddress = { name?: string | null; email?: string | null };
 
@@ -71,7 +71,7 @@ function ref(resultOf: string, name: string, path: string) {
   return { resultOf, name, path };
 }
 
-// ── The connection a session reads through ───────────────────────────
+// -- The connection a session reads through ---------------------------------------------------
 
 /** What a session needs from the binding that opened it. */
 export type SessionOptions = {
@@ -161,7 +161,7 @@ export async function resolveFolderPath(context: MailboxContext, path: readonly 
     : `More than one Fastmail folder is named ${path.slice(0, found.ambiguousAt + 1).join("/")}.`);
 }
 
-// ── Plain data ───────────────────────────────────────────────────────
+// -- Plain data -------------------------------------------------------------------------------
 
 function addresses(list: JmapAddress[] | null | undefined): EmailAddress[] {
   return (list ?? []).filter(entry => typeof entry.email === "string" && entry.email !== "")
@@ -278,10 +278,10 @@ const NEWEST_FIRST = [{ property: "receivedAt", isAscending: false }];
 function describeQuery(search: FastmailSearch | undefined): string {
   if (search === undefined) return "the newest mail";
   const text = JSON.stringify(search);
-  return `mail matching ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`;
+  return `mail matching ${text.length > 300 ? `${text.slice(0, 300)}...` : text}`;
 }
 
-// ── Cursors ──────────────────────────────────────────────────────────
+// -- Cursors ----------------------------------------------------------------------------------
 
 /** Pages messages newest first, each page one JMAP request. */
 function emailCursor(context: MailboxContext, filter: object | null, query: string): Cursor<FastmailEmailEntry> {
@@ -369,7 +369,7 @@ function threadCursor(context: MailboxContext, filter: object | null, query: str
   });
 }
 
-// ── Capabilities ─────────────────────────────────────────────────────
+// -- Capabilities -----------------------------------------------------------------------------
 
 /** Read access to the messages a connection can see: the whole mailbox, or one folder. */
 @validateRpc()

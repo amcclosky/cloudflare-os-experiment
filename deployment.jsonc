@@ -44,12 +44,15 @@
     "errorReporter": { "name": "cfos-exp-errors" }
   },
 
-  // Optional upstream Gatekeepers (GitHub, Slack, ...), keyed by slug, each its own Worker:
+  // Optional Gatekeepers, keyed by slug, each its own Worker: upstream's (GitHub, Slack, ...) and
+  // this repository's own packages/gatekeeper-* ones:
   //   "github": { "name": "<router-name>-gk-github" }
   // `pnpm cf-os init` offers them; `pnpm cf-os secrets` sets their OAuth credentials.
   // Reference: docs/customization.md#optional-gatekeepers
   "gatekeepers": {
-    "github": { "name": "cfos-exp-gk-github" }
+    "github": { "name": "cfos-exp-gk-github" },
+    // packages/gatekeeper-fastmail: read-only Fastmail mail, connected with an API token.
+    "fastmail": { "name": "cfos-exp-gk-fastmail" }
   },
 
   // This starter deploys Cloudflare Access mode. Cloudflare OS also supports built-in password

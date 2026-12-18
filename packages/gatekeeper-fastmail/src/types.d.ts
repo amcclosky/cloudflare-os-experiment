@@ -6,7 +6,7 @@ export interface Cursor<T> {
   next(): Promise<T[] | null>;
 }
 
-// ── Plain data types ────────────────────────────────────────────────
+// -- Plain data types -------------------------------------------------------------------------
 
 /** An email address with an optional display name. */
 export type EmailAddress = {
@@ -205,7 +205,7 @@ export type FastmailAttachmentEntry = {
   attachment: FastmailAttachment;
 }
 
-// ── Capabilities ────────────────────────────────────────────────────
+// -- Capabilities -----------------------------------------------------------------------------
 
 /**
  * Read access to the messages a connection can see: the whole mailbox, or one folder of it.

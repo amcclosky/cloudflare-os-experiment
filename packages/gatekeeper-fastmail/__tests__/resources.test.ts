@@ -96,4 +96,8 @@ describe("agent types", () => {
     const vendor = Object.create(GatekeeperVendor.prototype) as GatekeeperVendor;
     expect(await vendor.getTypeScriptTypes()).toBe(TYPES);
   });
+
+  it("stay within Latin-1, which upstream's release requires of a Worker bundle and minifying can't fix here", () => {
+    expect([...TYPES].filter(char => char.codePointAt(0)! > 0xFF)).toEqual([]);
+  });
 });

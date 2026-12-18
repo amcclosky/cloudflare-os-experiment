@@ -2,8 +2,9 @@
 
 A read-only Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, the
 mailbox session, observer checks and the folder picker all work. The agent API
-(`src/types.d.ts`) is still a draft for review. `cf-os` does not deploy this package; it is wired in like
-`packages/custom-gatekeeper` once it works.
+(`src/types.d.ts`) is still a draft for review. `cf-os` deploys it as the optional Gatekeeper
+`fastmail` when `deployment.jsonc` selects it under `gatekeepers`, building it in this workspace
+(see `docs/customization.md#optional-gatekeepers`).
 
 ## Resources
 
@@ -14,7 +15,7 @@ One resource type, `mailbox`, addressed by Fastmail web app URLs:
 | `https://app.fastmail.com/mail/` or `/mail/Inbox/` | The whole mailbox |
 | `https://app.fastmail.com/mail/<folder>/<subfolder>/` | One folder, named by path and resolved once to its stable ID |
 
-Fastmail's query string (`?u=…`) and any fragment are ignored. The top-level Inbox can't be bound
+Fastmail's query string (`?u=...`) and any fragment are ignored. The top-level Inbox can't be bound
 on its own (in any case), since its URL stands for the whole mailbox, as Gmail's `#inbox` does. A
 link to an open message (`<threadId>.<emailId>`), the composer or a search is refused. Those shapes
 come from third-party Fastmail tools; whether every URL Fastmail shows, nested folders included,
@@ -44,7 +45,7 @@ account doesn't have selects nothing, never the whole mailbox.
 
 ## Connecting
 
-The user creates a JMAP API token in Fastmail (Settings → Privacy & Security → Manage API tokens)
+The user creates a JMAP API token in Fastmail (Settings, then Privacy & Security, then Manage API tokens)
 and pastes it into a connect form, following the kit's "A pasted key instead of OAuth" recipe in
 `gatekeeper-kit/USAGE.md`. API tokens are not offered on Fastmail's Basic plan.
 
@@ -60,9 +61,11 @@ and pastes it into a connect form, following the kit's "A pasted key instead of 
   deletes it in Fastmail.
 - A first connect left unfinished for the kit's connect timeout deletes its account.
 
-Nothing is registered with Fastmail, so the Worker takes no secrets. Its only var, `BASE_URL`, is
-the Worker's public base URL, which the deploy sets. OAuth is deferred: Fastmail refuses an
-unregistered `https` redirect URI, so it needs a client ID Fastmail registers by email.
+Nothing is registered with Fastmail, so the Worker takes no secrets: `deploy-inputs.json` is `[]`,
+which replaces the OAuth `CLIENT_ID` and `CLIENT_SECRET` every Gatekeeper is otherwise assumed to
+need. Its only var, `BASE_URL`, is the Worker's public base URL, which the deploy sets. OAuth is
+deferred: Fastmail refuses an unregistered `https` redirect URI, so it needs a client ID Fastmail
+registers by email.
 
 ## Observers
 
@@ -89,3 +92,7 @@ pnpm --filter gatekeeper-fastmail exec wrangler deploy --dry-run
 Vitest refuses to start if `src/types.txt` is no longer a symlink to `src/types.d.ts`. After
 changing `wrangler.jsonc`, rerun `pnpm exec wrangler types` here and point `mainModule` in
 `worker-configuration.d.ts` back at `./src/index`.
+
+The bundle is minified, as upstream's are, and must hold no character above U+00FF: V8 stores a
+Worker's whole source two bytes per character otherwise. `__tests__/resources.test.ts` holds the
+agent types to Latin-1; keep user-facing strings ASCII too.
