@@ -137,7 +137,7 @@ Access policies decide who can sign in. The `admins` list decides which signed-i
 
 #### Amp login
 
-The optional `ampLogin` block lets Amp orbs of chosen projects sign in as one dedicated account, for checking changes against the live deployment, with no stored secret on the Amp side. It deploys `packages/amp-login`, an OpenID Connect provider on its own public hostname that trusts Amp's orb ID tokens. That provider becomes a second login method of the deployment's Access application, with an Allow policy of its own for the Amp account's email, so the account signs in on the public origin like anyone else. With two login methods, Access shows a picker in place of instant auth. See [packages/amp-login/README.md](../packages/amp-login/README.md) for the flow, the Access setup, and how to revoke it.
+The optional `ampLogin` block lets Amp orbs of chosen projects sign in as one dedicated account, for checking changes against the live deployment, with no stored secret on the Amp side. It deploys `packages/amp-login`, an OpenID Connect provider on its own public hostname that trusts Amp's orb ID tokens. That provider becomes a second login method of the deployment's Access application, with an Allow policy of its own for the Amp account's email, so the account signs in on the public origin like anyone else. A path-scoped Access application on the bridge's landing gives the Amp login instant auth, and Access's global session carries it to the rest of the site. With two login methods, the main application shows its own users a picker in place of instant auth. See [packages/amp-login/README.md](../packages/amp-login/README.md) for the flow, the Access setup, and how to revoke it.
 
 ### Storage
 

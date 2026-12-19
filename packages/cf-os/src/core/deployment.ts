@@ -784,6 +784,9 @@ export function generateConfigs(
       ? [{ binding: "GATEKEEPER_CUSTOM", service: config.workers.customGatekeeper!.name }]
       : []),
     ...optional.map(([slug, entry]) => ({ binding: gatekeeperBinding(slug), service: entry.name })),
+    // The router forwards /gatekeeper/amplogin/* to the bridge, which answers only its landing there
+    // (packages/amp-login/src/bridge.ts, LANDING_PATH).
+    ...(config.ampLogin ? [{ binding: "GATEKEEPER_AMPLOGIN", service: config.ampLogin.name }] : []),
   ];
 
   setCommon(workshop, config, config.workers.workshop.name);

@@ -5,15 +5,19 @@
 //   1. POST /exchange: an orb sends `amp orb id-token --audience <this origin>`. Its signature, issuer,
 //      audience, lifetime, single use and project are checked; the answer is a one-time login URL.
 //   2. GET /start: the URL. Its ticket is spent, a short-lived cookie on this origin remembers the
-//      login, and the browser is sent to the Access-protected router hostname.
-//   3. GET /authorize: the browser picks this login method on Access's login page, which sends it
-//      here. The cookie is spent and Access gets a one-time code.
+//      login, and the browser is sent to LANDING_PATH on the router, which a path-scoped Access
+//      application covers with this bridge as its only login method and instant auth.
+//   3. GET /authorize: Access sends the browser here. The cookie is spent and Access gets a
+//      one-time code.
 //   4. POST /token: Access's servers trade the code, with the client secret, for an ID token naming
 //      the Amp account's email. Access then issues its own session for that email, which is what
 //      the Workshop verifies: nothing behind Access trusts this Worker directly.
 //
 // Every credential here is single use and expires within minutes. The session Access issues lasts
 // as long as the Access application's session duration says.
+//
+//   5. GET LANDING_PATH: once signed in, the router forwards it here, and the browser goes on to the
+//      page it asked for. Access's global session signs it in there without another login page.
 
 import { randomToken, s256, signRs256, verifyRs256, type Claims, type SigningKey } from "./jwt.js";
 
@@ -28,6 +32,13 @@ const PENDING_SECONDS = 120;
 const CODE_SECONDS = 60;
 const ID_TOKEN_SECONDS = 300;
 const PENDING_COOKIE = "__Host-amp_login";
+
+/**
+ * Where a login lands on the router, which forwards `/gatekeeper/amplogin/*` to this Worker. Its own
+ * Access application gives the login instant auth, which the router's main one cannot while it
+ * offers its users their own login method beside this one.
+ */
+export const LANDING_PATH = "/gatekeeper/amplogin/land";
 
 /** One way in: orbs of `projectId` in `workspaceId`, and only threads `userIds` created when set. */
 export interface AllowRule {
@@ -229,7 +240,7 @@ async function start(url: URL, config: BridgeConfig, deps: Deps): Promise<Respon
   if (!record) return page(410, "This login link was already used or has expired. Ask the orb for a new one.");
   const pending = randomToken();
   await deps.store.add(`pending:${pending}`, { orb: record.orb } satisfies Pending, deps.now() + PENDING_SECONDS * 1000);
-  return redirect(`${config.routerOrigin}${record.next}`, {
+  return redirect(`${config.routerOrigin}${LANDING_PATH}?next=${encodeURIComponent(record.next)}`, {
     "Set-Cookie": `${PENDING_COOKIE}=${pending}; Path=/; Max-Age=${PENDING_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
   });
 }
@@ -326,6 +337,7 @@ export async function handle(request: Request, config: BridgeConfig, deps: Deps)
       case "POST /exchange": return await exchange(request, config, deps);
       case "GET /start": return await start(url, config, deps);
       case "GET /authorize": return await authorize(request, url, config, deps);
+      case `GET ${LANDING_PATH}`: return redirect(`${config.routerOrigin}${landingPath(url.searchParams.get("next"))}`);
       case "POST /token": return await token(request, config, deps);
       case "GET /jwks.json": return json({ keys: [(await deps.store.signingKey()).publicJwk] });
       case "GET /.well-known/openid-configuration": return json({

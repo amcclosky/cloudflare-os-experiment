@@ -767,6 +767,9 @@ test("puts the bridge on its own hostname and lands the Amp account on the publi
   const generated = generateConfigs(withAmpLogin, await baseConfigs(), catalog);
   // The account signs in through the deployment's own Access application, on its own hostname.
   assert.deepEqual(generated.router.routes, [{ pattern: "os.example.com", custom_domain: true }]);
+  // The login lands on the router's /gatekeeper/amplogin/land, which only the bridge answers.
+  assert.ok(generated.router.services!.some((service) =>
+    service.binding === "GATEKEEPER_AMPLOGIN" && service.service === "acme-cloudflare-os-amp-login"));
   assert.equal(generated.workshop.vars!.CF_ACCESS_AUD, "access-audience");
   const bridge = generated.ampLogin!;
   assert.equal(bridge.name, "acme-cloudflare-os-amp-login");

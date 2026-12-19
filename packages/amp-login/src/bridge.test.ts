@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "vitest";
-import { AMP_ISSUER, handle, type BridgeConfig, type Deps, type Store } from "./bridge.js";
+import { AMP_ISSUER, LANDING_PATH, handle, type BridgeConfig, type Deps, type Store } from "./bridge.js";
 import { generateSigningKey, s256, signRs256, verifyRs256, type Claims, type SigningKey } from "./jwt.js";
 
 const config: BridgeConfig = {
@@ -103,7 +103,7 @@ describe("the full login", () => {
     const { url } = await exchanged.json<{ url: string }>();
 
     const { started, back, tokenResponse } = await login(url, { pkce: true });
-    expect(started.headers.get("Location")).toBe("https://os.example.com/workspaces/abc");
+    expect(started.headers.get("Location")).toBe(`https://os.example.com${LANDING_PATH}?next=%2Fworkspaces%2Fabc`);
     expect(back.origin + back.pathname).toBe(CALLBACK);
     expect(back.searchParams.get("state")).toBe("access-state");
     expect(tokenResponse.status).toBe(200);
@@ -117,11 +117,20 @@ describe("the full login", () => {
     });
   });
 
+  test("the landing sends the browser on to the page it asked for", async () => {
+    const landed = await handle(new Request(`https://os.example.com${LANDING_PATH}?next=%2Fworkspaces%2Fabc`), config, deps);
+    expect(landed.status).toBe(302);
+    expect(landed.headers.get("Location")).toBe("https://os.example.com/workspaces/abc");
+  });
+
   test("lands on / for a next that is not a path on the router", async () => {
     for (const next of ["//evil.example.com/x", "https://evil.example.com", "/\\evil.example.com"]) {
       const { url } = await (await exchange(await signRs256(orbClaims(), amp), { next })).json<{ url: string }>();
       const started = await handle(new Request(url), config, deps);
-      expect(started.headers.get("Location")).toBe("https://os.example.com/");
+      expect(started.headers.get("Location")).toBe(`https://os.example.com${LANDING_PATH}?next=%2F`);
+      // A next written straight into the landing URL is held to the same rule.
+      const landed = await handle(new Request(`https://os.example.com${LANDING_PATH}?next=${encodeURIComponent(next)}`), config, deps);
+      expect(landed.headers.get("Location")).toBe("https://os.example.com/");
     }
   });
 });

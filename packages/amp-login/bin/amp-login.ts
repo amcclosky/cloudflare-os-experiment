@@ -41,8 +41,9 @@ if (command === "url") {
   process.exit(0);
 }
 
-// `token`: follow the login the way a browser would, keeping each host's cookies, until Access sets
-// its session cookie on the Amp account's hostname. That cookie's value is the Access token.
+// `token`: follow the login the way a browser would, keeping each host's cookies, to the page it
+// lands on. Access sets its cookie on the router's hostname twice: first for the landing's own
+// application, then, from its global session, for the main one. The last one is the Access token.
 const lands = new URL(body.lands).host;
 const jar = new Map<string, Map<string, string>>();
 const cookiesFor = (host: string) => [...jar.entries()]
@@ -60,17 +61,17 @@ for (let hop = 0; hop < 20; hop++) {
     if (!jar.has(domain)) jar.set(domain, new Map());
     jar.get(domain)!.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
   }
-  const token = host === lands ? jar.get(lands)?.get("CF_Authorization") : undefined;
-  if (token) {
-    console.log(token);
-    process.exit(0);
-  }
   // Access's login page offers each login method as a link (and with only one, follows it by script):
   // follow the link to the bridge's /authorize, and no other.
   const page = response.status === 200 && new URL(url).pathname.startsWith("/cdn-cgi/access/login/")
     ? await response.text() : "";
   const authorize = new RegExp(`href="(${origin.replaceAll(".", "\\.")}/authorize\\?[^"]+)"`).exec(page)?.[1];
   const location = response.headers.get("Location") ?? authorize?.replaceAll("&amp;", "&");
+  const token = jar.get(lands)?.get("CF_Authorization");
+  if (response.status === 200 && host === lands && !authorize && token) {
+    console.log(token);
+    process.exit(0);
+  }
   if (!location || (!authorize && (response.status < 300 || response.status >= 400))) {
     console.error(`The login stopped at ${new URL(url).origin}${new URL(url).pathname} with HTTP ${response.status}.`);
     process.exit(1);
