@@ -182,8 +182,12 @@ const resourcePaths = [
   "context.kvNamespaceId",
   "resources.blueprintsKvNamespaceId",
   "resources.avatarsKvNamespaceId",
+  "resources.urlIdsKvNamespaceId",
   "resources.blueprintContentBucket",
 ];
+
+/** Resources a deployment file may leave out, which then provision like `null`. */
+const optionalResourcePaths = new Set(["resources.urlIdsKvNamespaceId"]);
 
 function valueAt(object: DeploymentConfig, path: string): unknown {
   return path.split(".").reduce<unknown>(
@@ -299,6 +303,7 @@ export function validateConfig(config: DeploymentConfig): DeploymentConfig {
 
   for (const path of resourcePaths) {
     const value = valueAt(config, path);
+    if (value === undefined && optionalResourcePaths.has(path)) continue;
     if (value === undefined || value !== null && (typeof value !== "string" || !value)) {
       throw new Error(`Deployment resource must be null or a non-empty string: ${path}`);
     }
@@ -832,6 +837,8 @@ export function generateConfigs(
       ? { id: config.resources.blueprintsKvNamespaceId } : {}) },
     { binding: "AVATARS", ...(config.resources.avatarsKvNamespaceId
       ? { id: config.resources.avatarsKvNamespaceId } : {}) },
+    { binding: "URL_IDS", ...(config.resources.urlIdsKvNamespaceId
+      ? { id: config.resources.urlIdsKvNamespaceId } : {}) },
   ];
   workshop.r2_buckets = [
     { binding: "BLUEPRINT_CONTENT", ...(config.resources.blueprintContentBucket

@@ -64,6 +64,7 @@ const validConfig: DeploymentConfig = {
   resources: {
     blueprintsKvNamespaceId: "blueprints-kv-id",
     avatarsKvNamespaceId: "avatars-kv-id",
+    urlIdsKvNamespaceId: "url-ids-kv-id",
     blueprintContentBucket: "cloudflare-os-blueprints",
   },
   observability: {
@@ -270,6 +271,7 @@ test("generates Access-mode Workshop, Context, and custom Gatekeeper configs", a
   assert.deepEqual(generated.workshop.kv_namespaces, [
     { binding: "BLUEPRINTS", id: "blueprints-kv-id" },
     { binding: "AVATARS", id: "avatars-kv-id" },
+    { binding: "URL_IDS", id: "url-ids-kv-id" },
   ]);
   assert.equal(generated.workshop.r2_buckets![0].bucket_name, "cloudflare-os-blueprints");
   assert.equal(generated.context.name, "acme-cloudflare-os-context");
@@ -641,9 +643,11 @@ test("generates binding-only storage for automatic provisioning", async () => {
 
   const generated = generateConfigs(config, await baseConfigs(), catalog);
 
+  // URL_IDS is absent from the file, as in one written before upstream added it.
   assert.deepEqual(generated.workshop.kv_namespaces, [
     { binding: "BLUEPRINTS" },
     { binding: "AVATARS" },
+    { binding: "URL_IDS" },
   ]);
   assert.deepEqual(generated.workshop.r2_buckets, [{ binding: "BLUEPRINT_CONTENT" }]);
   assert.deepEqual(generated.context.kv_namespaces, [{ binding: "CONTEXT_COLLECTIONS" }]);

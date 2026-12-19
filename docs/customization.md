@@ -147,6 +147,7 @@ Wrangler supports [automatic provisioning](https://developers.cloudflare.com/wor
 "resources": {
   "blueprintsKvNamespaceId": null,
   "avatarsKvNamespaceId": null,
+  "urlIdsKvNamespaceId": null,
   "blueprintContentBucket": null
 }
 ```

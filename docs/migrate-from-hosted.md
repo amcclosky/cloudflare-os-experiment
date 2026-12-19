@@ -398,6 +398,7 @@ The hosted flow names each resource after the instance and the binding:
 "resources": {
   "blueprintsKvNamespaceId": "<id of N-blueprints>",
   "avatarsKvNamespaceId": "<id of N-avatars>",
+  "urlIdsKvNamespaceId": "<id of N-url-ids>",
   "blueprintContentBucket": "N-blueprint-content"
 }
 ```

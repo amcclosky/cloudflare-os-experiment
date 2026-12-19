@@ -133,6 +133,7 @@
   "resources": {
     "blueprintsKvNamespaceId": null,
     "avatarsKvNamespaceId": null,
+    "urlIdsKvNamespaceId": null,
     "blueprintContentBucket": null
   },
 

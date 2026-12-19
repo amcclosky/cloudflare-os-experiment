@@ -105,6 +105,12 @@ export function matchers(n: string, names: CoreNames = {}): Matcher[] {
       path: ["resources", "avatarsKvNamespaceId"], value: "id", source: hosted,
     },
     {
+      label: "URL ids KV namespace", kind: "kv", name: `${n}-url-ids`,
+      path: ["resources", "urlIdsKvNamespaceId"], value: "id", source: hosted,
+      missing: "instances on a release from before workspace and gadget links had their own ids " +
+        "have none; the deploy creates it",
+    },
+    {
       label: "Context collections KV namespace", kind: "kv", name: `${n}-context-collections`,
       path: ["context", "kvNamespaceId"], value: "id", source: hosted,
     },

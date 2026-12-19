@@ -152,6 +152,11 @@ export interface DeploymentConfig {
   resources: {
     blueprintsKvNamespaceId: string | null;
     avatarsKvNamespaceId: string | null;
+    /**
+     * Where each workspace's and gadget's link id leads (the Workshop's URL_IDS). Optional, as
+     * deployment files from before upstream added it lack it; absent asks for provisioning too.
+     */
+    urlIdsKvNamespaceId?: string | null;
     blueprintContentBucket: string | null;
   };
   observability: DeploymentObservabilityConfig;

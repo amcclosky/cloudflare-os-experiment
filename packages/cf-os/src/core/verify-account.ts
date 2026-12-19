@@ -92,6 +92,7 @@ function kvPaths(config: DeploymentConfig) {
     ["context.kvNamespaceId", config.context.kvNamespaceId],
     ["resources.blueprintsKvNamespaceId", config.resources.blueprintsKvNamespaceId],
     ["resources.avatarsKvNamespaceId", config.resources.avatarsKvNamespaceId],
+    ["resources.urlIdsKvNamespaceId", config.resources.urlIdsKvNamespaceId ?? null],
   ] as const;
 }
 
