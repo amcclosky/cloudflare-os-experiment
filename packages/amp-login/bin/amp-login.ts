@@ -65,8 +65,13 @@ for (let hop = 0; hop < 20; hop++) {
     console.log(token);
     process.exit(0);
   }
-  const location = response.headers.get("Location");
-  if (response.status < 300 || response.status >= 400 || !location) {
+  // Access's login page sends a browser on to the bridge with a script (instant auth with PKCE),
+  // not a redirect: follow its link to the bridge's /authorize, and no other.
+  const page = response.status === 200 && new URL(url).pathname.startsWith("/cdn-cgi/access/login/")
+    ? await response.text() : "";
+  const authorize = new RegExp(`href="(${origin.replaceAll(".", "\\.")}/authorize\\?[^"]+)"`).exec(page)?.[1];
+  const location = response.headers.get("Location") ?? authorize?.replaceAll("&amp;", "&");
+  if (!location || (!authorize && (response.status < 300 || response.status >= 400))) {
     console.error(`The login stopped at ${new URL(url).origin}${new URL(url).pathname} with HTTP ${response.status}.`);
     process.exit(1);
   }
