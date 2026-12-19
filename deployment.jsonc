@@ -52,9 +52,9 @@
   "gatekeepers": {
     "github": { "name": "cfos-exp-gk-github" },
     // packages/gatekeeper-fastmail: Fastmail mail, connected with an API token. Its new-mail hooks
-    // poll every minute; "vars": { "FASTMAIL_HOOK_DELIVERY": "push" } uses Fastmail's pushes
-    // instead, which need an Access Bypass on /gatekeeper/fastmail/push/* (see its README).
-    "fastmail": { "name": "cfos-exp-gk-fastmail" },
+    // use Fastmail's pushes, which need the Access Bypass on /gatekeeper/fastmail/push/* (the
+    // "Cloudflare OS cfos-exp (Fastmail push)" application); without "vars" they poll every minute.
+    "fastmail": { "name": "cfos-exp-gk-fastmail", "vars": { "FASTMAIL_HOOK_DELIVERY": "push" } },
     // Gmail, Docs, Sheets, Slides, Drive, Calendar, Chat, Tasks and BigQuery. Binds upstream's PDF
     // renderer, deployed beside it as cfos-exp-pdf-renderer (workers.pdfRenderer).
     "google": { "name": "cfos-exp-gk-google" }

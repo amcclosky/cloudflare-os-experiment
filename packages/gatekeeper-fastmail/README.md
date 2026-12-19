@@ -159,8 +159,9 @@ deletes it at the next alarm.
 Checked against a real Fastmail account: a hook enabled on the whole mailbox received a message
 the account sent itself 7 seconds after the send applied, once, with one firing (the Sent copy
 started none); both copies were deleted afterwards. Pushes Fastmail encrypted (a verification and
-two state changes) decrypted with `src/webpush.ts`. The driver's push flow end to end ran only
-against the fake, since the test Worker has no public URL.
+two state changes) decrypted with `src/webpush.ts`. In a production deployment with the Bypass,
+connecting made Fastmail verify a subscription at once, and a message the account sent itself
+reached an enabled hook about a second after the send, once.
 
 ## Choosing what to connect
 
