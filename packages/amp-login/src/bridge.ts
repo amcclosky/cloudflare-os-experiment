@@ -40,6 +40,13 @@ const PENDING_COOKIE = "__Host-amp_login";
  */
 export const LANDING_PATH = "/gatekeeper/amplogin/land";
 
+/**
+ * The same hop for the deployment's own users: a bookmark whose path-scoped Access application has
+ * their usual login method alone, and so instant auth, which the main one gave up to offer this
+ * bridge beside it. Access's global session then carries them to the page they asked for.
+ */
+export const SIGN_IN_PATH = "/gatekeeper/amplogin/sign-in";
+
 /** One way in: orbs of `projectId` in `workspaceId`, and only threads `userIds` created when set. */
 export interface AllowRule {
   workspaceId: string;
@@ -337,7 +344,8 @@ export async function handle(request: Request, config: BridgeConfig, deps: Deps)
       case "POST /exchange": return await exchange(request, config, deps);
       case "GET /start": return await start(url, config, deps);
       case "GET /authorize": return await authorize(request, url, config, deps);
-      case `GET ${LANDING_PATH}`: return redirect(`${config.routerOrigin}${landingPath(url.searchParams.get("next"))}`);
+      case `GET ${LANDING_PATH}`:
+      case `GET ${SIGN_IN_PATH}`: return redirect(`${config.routerOrigin}${landingPath(url.searchParams.get("next"))}`);
       case "POST /token": return await token(request, config, deps);
       case "GET /jwks.json": return json({ keys: [(await deps.store.signingKey()).publicJwk] });
       case "GET /.well-known/openid-configuration": return json({

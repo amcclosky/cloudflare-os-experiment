@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "vitest";
-import { AMP_ISSUER, LANDING_PATH, handle, type BridgeConfig, type Deps, type Store } from "./bridge.js";
+import { AMP_ISSUER, LANDING_PATH, SIGN_IN_PATH, handle, type BridgeConfig, type Deps, type Store } from "./bridge.js";
 import { generateSigningKey, s256, signRs256, verifyRs256, type Claims, type SigningKey } from "./jwt.js";
 
 const config: BridgeConfig = {
@@ -117,10 +117,14 @@ describe("the full login", () => {
     });
   });
 
-  test("the landing sends the browser on to the page it asked for", async () => {
-    const landed = await handle(new Request(`https://os.example.com${LANDING_PATH}?next=%2Fworkspaces%2Fabc`), config, deps);
-    expect(landed.status).toBe(302);
-    expect(landed.headers.get("Location")).toBe("https://os.example.com/workspaces/abc");
+  test("the landing and the users' sign-in bookmark send the browser on to the page it asked for", async () => {
+    for (const path of [LANDING_PATH, SIGN_IN_PATH]) {
+      const landed = await handle(new Request(`https://os.example.com${path}?next=%2Fworkspaces%2Fabc`), config, deps);
+      expect(landed.status).toBe(302);
+      expect(landed.headers.get("Location")).toBe("https://os.example.com/workspaces/abc");
+      const bare = await handle(new Request(`https://os.example.com${path}`), config, deps);
+      expect(bare.headers.get("Location")).toBe("https://os.example.com/");
+    }
   });
 
   test("lands on / for a next that is not a path on the router", async () => {
