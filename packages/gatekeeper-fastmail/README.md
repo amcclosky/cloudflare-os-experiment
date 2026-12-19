@@ -1,8 +1,8 @@
 # Fastmail Gatekeeper
 
-A read-only Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, the
-mailbox session, observer checks and the folder picker all work. The agent API
-(`src/types.d.ts`) is still a draft for review. `cf-os` deploys it as the optional Gatekeeper
+A Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, reading,
+archiving, trashing, marking, filing and folder management, observer checks and the folder picker
+all work. Drafts and sending are not built yet. The agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
 `fastmail` when `deployment.jsonc` selects it under `gatekeepers`, building it in this workspace
 (see `docs/customization.md#optional-gatekeepers`).
 
@@ -31,6 +31,48 @@ Every read is a live JMAP request; nothing is cached.
 Every JMAP URL the session names (`apiUrl`, `downloadUrl`) must be HTTPS on a Fastmail host, since
 the token goes with each request. A token Fastmail refuses during a read is treated as dead: the
 Workshop is told once, and reads ask for a reconnect until one lands.
+
+## Changing mail
+
+Every change goes through the approval queue as one of the kit's actions (`src/actions.ts`), with
+branches adopted: each chat sees only its own pending changes, plus staged ones.
+
+| Kind | Methods | JMAP |
+| --- | --- | --- |
+| `archive` | `archive` | Inbox (or the bound folder) swapped for the Archive role folder |
+| `trash` | `trash` | Trash alone |
+| `file` | `moveToFolder`, `addToFolder`, `removeFromFolder` | `mailboxIds` set, or one entry added or removed |
+| `markRead`, `flag` | `markRead`/`markUnread`, `flag`/`unflag` | `$seen`, `$flagged` |
+| `folderCreate`, `folderRename`, `folderDelete` | on `FastmailMailboxSession` | `Mailbox/set`, deleting with `onDestroyRemoveEmails: false` |
+
+Every kind is auto-approvable. Trash and folder delete fall under upstream's rule 1 but are kept
+`true` by the maintainer's decision, as upstream keeps Gmail's trash and label delete: Trash keeps
+mail until it is emptied, and only an empty folder is deleted, which Fastmail enforces too
+(`mailboxHasEmail`).
+
+- **Fixed targets.** A change names its messages when it is submitted: a conversation's visible
+  messages, up to `lastEmailId` when given, less those it would not change. One that changes
+  nothing submits nothing.
+- **Folder connections stay inside their folder.** Archive and trash move mail out of the bound
+  folder; moving or adding mail anywhere else throws, and folder management is only on the
+  whole-mailbox session.
+- **Created folders** get a provisional ID (`new-folder-<n>`, `ProvisionalIds`) that later actions
+  depend on and every method resolves, so it keeps working once Fastmail has the folder. Applying a
+  create looks for a folder it made on an earlier attempt first.
+- **Fence.** Actions are fenced to the JMAP account pinned at connect, which a reconnect must keep,
+  so pending changes survive a reconnect to the same mailbox.
+- **Read-only tokens.** A change is refused before submission when the session reports the account
+  `isReadOnly`.
+
+Reads overlay the session's pending changes on Fastmail's answer: opened messages and
+conversations, `folderIds` and the read and flag state, folder names and counts, and listings,
+which drop a message a change takes out and serve one a change brings in. A search for words is
+the gap: only Fastmail can run it, so a message moved into the searched folder appears once the
+move applies. The overlay reports the same `account/<id>` as any read.
+
+Checked against a real Fastmail account with the gatekeeper's own code: folder create, nested
+create, rename and delete, flag, read, add, remove, move, archive from a folder connection, and
+trash all applied as described.
 
 ## Choosing what to connect
 
@@ -68,7 +110,7 @@ registers by email.
 
 ## Observers
 
-Every read reports `account/<jmapAccountId>`. The mailbox is private to that Fastmail account, so
+Changes return nothing, so they record no observation. Every read reports `account/<jmapAccountId>`. The mailbox is private to that Fastmail account, so
 `verifyObserverAccess()` admits only an observer whose own connection's *primary* mail account is
 the same ID, asked live with the observer's own token, and refuses any other ID. Reaching the
 account as one shared with the observer does not count, since JMAP shares folder by folder. An

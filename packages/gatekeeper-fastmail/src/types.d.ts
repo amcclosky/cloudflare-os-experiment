@@ -220,11 +220,15 @@ export type FastmailAttachmentEntry = {
 // -- Capabilities -----------------------------------------------------------------------------
 
 /**
- * Read access to the messages a connection can see: the whole mailbox, or one folder of it.
+ * The messages a connection can see, and changes to them: the whole mailbox, or one folder of it.
  *
  * A folder connection sees only messages currently in that folder, not in the folders inside it.
  * Its listings and searches stay in it, and opening a message or conversation shows only the
  * messages in it.
+ *
+ * Every change shows at once in what you read: in listings, opened messages and conversations,
+ * `folderIds`, `isUnread`, `isFlagged`, and folders and their counts. Every method that changes
+ * mail throws on a connection whose token Fastmail gave read-only access.
  */
 export interface FastmailScopedSession {
   /** The mailbox's own address, so it can be told apart from other people in a conversation. */
@@ -243,7 +247,13 @@ export interface FastmailScopedSession {
    */
   listThreads(): Promise<Cursor<FastmailThreadEntry>>;
 
-  /** Search conversations, newest first. A conversation matches when any message in it does. */
+  /**
+   * Search conversations, newest first. A conversation matches when any message in it does.
+   *
+   * A search for words (`text`, `from`, `to`, `cc`, `subject` or `body`) finds a message you just
+   * moved into a folder, or marked, only once Fastmail has the change; open it with
+   * {@link getEmail} meanwhile.
+   */
   searchThreads(search: FastmailSearch): Promise<Cursor<FastmailThreadEntry>>;
 
   /**
@@ -252,7 +262,7 @@ export interface FastmailScopedSession {
    */
   listEmails(): Promise<Cursor<FastmailEmailEntry>>;
 
-  /** Search messages, newest first. */
+  /** Search messages, newest first. Words are searched as for {@link searchThreads}. */
   searchEmails(search: FastmailSearch): Promise<Cursor<FastmailEmailEntry>>;
 
   /** Open a message by its ID. Throws if this connection can't see it. */
@@ -266,6 +276,23 @@ export interface FastmailScopedSession {
 export interface FastmailMailboxSession extends FastmailScopedSession {
   /** List every folder in the mailbox, Junk and Trash included. */
   listFolders(): Promise<FastmailFolder[]>;
+
+  /**
+   * Create a folder, at the top level or inside `parentId`. Its ID works at once, for moving
+   * messages into it, and keeps working once Fastmail has made it, though {@link listFolders}
+   * then lists it under Fastmail's own ID. Throws when the parent already has a folder of that
+   * name, or for a name with a slash in it.
+   */
+  createFolder(name: string, parentId?: string): Promise<FastmailFolder>;
+
+  /** Rename a folder the user created. Fastmail's own folders, such as Inbox, can't be renamed. */
+  renameFolder(folderId: string, name: string): Promise<FastmailFolder>;
+
+  /**
+   * Delete an empty folder the user created. Throws for a folder that holds messages or other
+   * folders, and for Fastmail's own folders: move its messages out first.
+   */
+  deleteFolder(folderId: string): Promise<void>;
 }
 
 /** One conversation. */
@@ -274,6 +301,51 @@ export interface FastmailThread {
 
   /** Its messages this connection can see, oldest first. */
   emails(): Promise<FastmailEmailEntry[]>;
+
+  /**
+   * Move the conversation's messages out of the Inbox and into Archive. On a folder connection,
+   * they leave the connection's folder instead, and can no longer be opened through it.
+   *
+   * Every method here that changes messages takes `lastEmailId`: when given, only the messages
+   * received up to and including that one change. Pass the {@link FastmailThreadInfo.latestEmailId}
+   * you read, so a message that arrived since is left alone. Only messages this connection can
+   * see change.
+   */
+  archive(lastEmailId?: string): Promise<void>;
+
+  /** Move the conversation's messages to Trash, out of every other folder. */
+  trash(lastEmailId?: string): Promise<void>;
+
+  /** Mark the conversation's messages read. */
+  markRead(lastEmailId?: string): Promise<void>;
+
+  /** Mark the conversation's messages unread. */
+  markUnread(lastEmailId?: string): Promise<void>;
+
+  /** Flag the conversation's messages. */
+  flag(lastEmailId?: string): Promise<void>;
+
+  /** Remove the flag from the conversation's messages. */
+  unflag(lastEmailId?: string): Promise<void>;
+
+  /**
+   * Move the conversation's messages into one folder, by {@link FastmailFolder.id}, out of every
+   * other. Use {@link archive} or {@link trash} for those folders. Throws on a folder connection.
+   */
+  moveToFolder(folderId: string, lastEmailId?: string): Promise<void>;
+
+  /**
+   * Put the conversation's messages in one more folder, keeping the folders they are in. Fastmail
+   * shows such a message in each of its folders, or as a label when the account uses labels.
+   * Throws on a folder connection.
+   */
+  addToFolder(folderId: string, lastEmailId?: string): Promise<void>;
+
+  /**
+   * Take the conversation's messages out of one folder. Throws for a message the folder is the
+   * only folder of: move it instead. Throws on a folder connection.
+   */
+  removeFromFolder(folderId: string, lastEmailId?: string): Promise<void>;
 }
 
 /** One message. */
@@ -291,6 +363,32 @@ export interface FastmailEmail {
 
   /** Its attachments, inline images included, in the order the message holds them. */
   attachments(): Promise<FastmailAttachmentEntry[]>;
+
+  /**
+   * Move the message out of the Inbox and into Archive. On a folder connection, it leaves the
+   * connection's folder instead, and can no longer be opened through it.
+   */
+  archive(): Promise<void>;
+
+  /** Move the message to Trash, out of every other folder. */
+  trash(): Promise<void>;
+
+  markRead(): Promise<void>;
+
+  markUnread(): Promise<void>;
+
+  flag(): Promise<void>;
+
+  unflag(): Promise<void>;
+
+  /** As {@link FastmailThread.moveToFolder}, for this message. Throws on a folder connection. */
+  moveToFolder(folderId: string): Promise<void>;
+
+  /** As {@link FastmailThread.addToFolder}, for this message. Throws on a folder connection. */
+  addToFolder(folderId: string): Promise<void>;
+
+  /** As {@link FastmailThread.removeFromFolder}, for this message. Throws on a folder connection. */
+  removeFromFolder(folderId: string): Promise<void>;
 }
 
 /** One attachment of a message. */

@@ -7,9 +7,11 @@
 // session it mints, can't be handed to the test, so TestHooks runs each scenario itself -- a chain
 // of calls on a session -- and returns the result as plain data.
 
-import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
+import { runBranchHarness } from "@gadgets/gatekeeper-kit/testing";
 import type {
-  ConnectHandoff, GatekeeperConnectCallback, ObservationDescription,
+  ActionDescription, ActionKind, ApplyActionsResult, ApprovalQueue, BranchView, ConnectHandoff,
+  GatekeeperConnectCallback, GitCache, ObservationDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
 import type { AccountProps, FastmailAccount } from "../src/account.js";
 import {
@@ -88,16 +90,31 @@ export class TestCallback extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
   }
 }
 
-/** An approval queue that records the observations it is asked to authorize, and refuses on demand. */
+/**
+ * An approval queue that records the observations it is asked to authorize, and refuses on demand,
+ * and the actions submitted to it, which it holds.
+ */
 class RecordingQueue extends RpcTarget {
   readonly observations: ObservationDescription[] = [];
+  readonly actions: { id: number; description: ActionDescription }[] = [];
   refuse = false;
+
+  async submitAction(id: number, description: ActionDescription): Promise<void> {
+    this.actions.push({ id, description });
+  }
+
+  async holdsAction(id: number): Promise<boolean> {
+    return this.actions.some(action => action.id === id);
+  }
 
   async authorizeObservation(description: ObservationDescription): Promise<void> {
     this.observations.push(description);
     if (this.refuse) throw new Error("The approval queue refused this observation.");
   }
 }
+
+/** The git cache the Workshop hands `applyActions()`, which this gatekeeper never calls. */
+class NoGitCache extends RpcTarget {}
 
 /** A call's result as plain data: an expected rejection crossing RPC also reports as unhandled. */
 export type Outcome<T> = { ok: T } | { error: string };
@@ -136,7 +153,11 @@ type TestExports = {
 type Callable = Record<string, unknown> & Partial<Disposable>;
 
 type GatekeeperFacet = {
-  startSession(queue: RecordingQueue): Promise<Callable>;
+  startSession(queue: RecordingQueue | RpcStub<ApprovalQueue>, branch?: BranchView): Promise<Callable>;
+  applyActions(branch: BranchView, actions: number[], cache: RpcStub<GitCache>): Promise<ApplyActionsResult>;
+  stageActions(branch: BranchView, actions: number[]): Promise<void>;
+  rejectAction(action: number): Promise<{ restart?: boolean; rejected?: number[] }>;
+  getAutoApprovableActions(): Promise<ActionKind[]>;
   verifyObserverAccess(observers: { id: string; verifier: Fetcher }[], subresources: string[]):
     Promise<{ allowedObserverIds: string[] }>;
 };
@@ -184,6 +205,42 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
       // Read once the session is gone, as an agent may read a PDF's text it was handed.
       return await plain(current);
     });
+  }
+
+  /** The actions submitted on the binding, with how each was described. */
+  actions(facetName: string): { id: number; description: ActionDescription }[] {
+    return this.#queue(facetName).actions;
+  }
+
+  /** Applies the binding's actions, as the Workshop does once they are approved. */
+  async apply(facetName: string, props: MailboxProps, ids: number[]): Promise<Outcome<ApplyActionsResult>> {
+    return await outcome(() => this.#gatekeeper(facetName, props)
+      .applyActions({ branch: null }, ids, new RpcStub(new NoGitCache()) as unknown as RpcStub<GitCache>));
+  }
+
+  async reject(facetName: string, props: MailboxProps, id: number): Promise<Outcome<unknown>> {
+    return await outcome(async () => await plain(await this.#gatekeeper(facetName, props).rejectAction(id)));
+  }
+
+  async autoApprovable(facetName: string, props: MailboxProps): Promise<ActionKind[]> {
+    return await plain(await this.#gatekeeper(facetName, props).getAutoApprovableActions()) as ActionKind[];
+  }
+
+  /**
+   * Upstream's branch harness against the binding: each case submits a folder named by its marker
+   * and reads it back from the folder listing.
+   */
+  async branchHarness(facetName: string, props: MailboxProps): Promise<Outcome<void>> {
+    const facet = this.#gatekeeper(facetName, props);
+    type Session = Record<string, (...args: unknown[]) => Promise<unknown>>;
+    return await outcome(() => runBranchHarness<Session>({
+      startSession: async (queue, branch) => await facet.startSession(queue, branch) as unknown as Session,
+      applyActions: (branch, actions, cache) => facet.applyActions(branch, actions, cache),
+      stageActions: (branch, actions) => facet.stageActions(branch, actions),
+      submit: (session, marker) => session.createFolder!(marker),
+      reads: async (session, marker) =>
+        ((await session.listFolders!()) as { name: string }[]).some(folder => folder.name === marker),
+    }));
   }
 
   /** The observations the binding's queue was asked to authorize. */

@@ -21,7 +21,7 @@ export const MAILBOX_RESOURCE: SupportedResource = {
   id: "mailbox",
   urlPattern: `${APP_ORIGIN}/mail/*`,
   title: "Fastmail Mailbox",
-  description: "Read email in your whole mailbox or in one folder.",
+  description: "Read and organize email in your whole mailbox or in one folder.",
   // Private to the connected account (see accountSubresourceId), so the Share dialog warns upfront.
   ownerOnly: true,
   icon: FASTMAIL_ICON,

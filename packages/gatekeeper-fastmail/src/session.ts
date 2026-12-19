@@ -1,16 +1,24 @@
-// The read-only mailbox session an agent or Gadget holds, and the conversation, message and
-// attachment capabilities it hands out.
+// The mailbox session an agent or Gadget holds, and the conversation, message and attachment
+// capabilities it hands out.
 //
 // Every read is one JMAP request with the connection's token (see `JmapConnection`). Every read that returns data reports the account it came from (`account/<id>`), and
-// nothing is cached: a read always shows Fastmail's current state.
+// nothing is cached: a read shows Fastmail's current state with the session's pending changes
+// replayed over it (`foldEmail`, `foldFolders`). Changes go through the kit's action set
+// (`actions.ts`), each naming the messages it changes when it is submitted.
 
 import { RpcTarget, type RpcStub } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
+import type { ActionSession } from "@gadgets/gatekeeper-kit/actions";
 import { OffsetCursor } from "@gadgets/gatekeeper-kit/cursors";
 import { ResponseTooLargeError } from "@gadgets/gatekeeper-kit/response-body";
+import type { ProvisionalIds } from "@gadgets/gatekeeper-kit/simulation";
 import type { ApprovalQueue, ObservationDescription } from "@gadgets/workshop-shared/gatekeeper";
+import {
+  foldEmail, foldFolders, pendingEmailIds, provisionalFolderId,
+  type Actions, type FolderChange, type PendingAction,
+} from "./actions.js";
 import type { JmapConnection } from "./connection.js";
-import { findFolder, folderNames, readFolders } from "./folders.js";
+import { findFolder, folderNames, readFolders, type Folder } from "./folders.js";
 import {
   SUBMISSION_CAPABILITY, jmapDownload, jmapOpenDownload, jmapRequest, type JmapCall, type JmapEndpoint,
   type JmapMailbox,
@@ -84,6 +92,10 @@ export type SessionOptions = {
   connection: JmapConnection;
   /** The session's approval queue, owned by the session. */
   queue: RpcStub<ApprovalQueue>;
+  /** The session's handle on the binding's actions: what it submits, and what it sees pending. */
+  actions: ActionSession<Actions>;
+  /** Created folders' provisional IDs, and Fastmail's once they exist. */
+  folders: ProvisionalIds<string>;
   /** The folder a folder connection is bound to, by ID; null for a whole-mailbox connection. */
   folderId(context: MailboxContext): Promise<string | null>;
   /** What reads a PDF attachment's text; absent on a Worker without the Workers AI binding. */
@@ -100,6 +112,8 @@ type Observation = ObservationDescription & { subresources: string[] };
 export class MailboxContext {
   readonly queue: RpcStub<ApprovalQueue>;
   readonly connection: JmapConnection;
+  readonly actions: ActionSession<Actions>;
+  readonly folders: ProvisionalIds<string>;
   readonly convertPdf?: PdfConverter;
   readonly #folderId: () => Promise<string | null>;
   #folder?: Promise<string | null>;
@@ -108,8 +122,64 @@ export class MailboxContext {
   constructor(options: SessionOptions) {
     this.queue = options.queue;
     this.connection = options.connection;
+    this.actions = options.actions;
+    this.folders = options.folders;
     this.convertPdf = options.convertPdf;
     this.#folderId = () => options.folderId(this);
+  }
+
+  /** The changes this session sees pending, in replay order. Read afresh for every read. */
+  pending(): PendingAction[] {
+    return this.actions.pending();
+  }
+
+  /** `email` as the session's pending changes leave it. */
+  fold<E extends JmapEmail>(email: E, pending: readonly PendingAction[] = this.pending()): E {
+    return foldEmail(email, pending, id => this.folders.resolve(id));
+  }
+
+  /**
+   * Every folder as the session's pending changes leave it, counts included: a message a pending
+   * change moves, or marks read or unread, counts where it will be.
+   */
+  async foldedFolders(): Promise<Folder[]> {
+    const pending = this.pending();
+    const resolve = (id: string) => this.folders.resolve(id);
+    const touched = pendingEmailIds(pending);
+    const [folders, emails] = await Promise.all([
+      readFolders(this.connection),
+      touched.length === 0 ? [] : this.request(accountId => [
+        ["Email/get", { accountId, ids: touched, properties: ["id", "mailboxIds", "keywords"] }, "e"],
+      ]).then(results => (results.get("e") as GetResponse<JmapEmail>).list),
+    ]);
+    const folded = foldFolders(folders, pending, resolve);
+    const byId = new Map(folded.map(folder => [folder.id, folder]));
+    const count = (email: JmapEmail, sign: number) => {
+      for (const id of Object.keys(email.mailboxIds)) {
+        const folder = byId.get(id);
+        if (folder === undefined || !email.mailboxIds[id]) continue;
+        folder.totalEmails += sign;
+        if (email.keywords?.$seen !== true) folder.unreadEmails += sign;
+      }
+    };
+    for (const email of emails) {
+      count(email, -1);
+      count(foldEmail(email, pending, resolve), 1);
+    }
+    return folded;
+  }
+
+  /**
+   * Submits a change, fenced to the account pinned at connect.
+   * @throws When Fastmail gave the token read-only access, before anything is submitted.
+   */
+  async submit<K extends keyof Actions>(kind: K, payload: Actions[K]): Promise<void> {
+    const { accountId, isReadOnly } = await this.run(async (_, mailbox) => mailbox);
+    if (isReadOnly) {
+      throw new Error("This Fastmail connection is read only: its token can't change mail. "
+        + "Reconnect Fastmail with a token that has full Email access.");
+    }
+    await this.actions.submit(kind, payload, { fence: { generation: accountId } });
   }
 
   /** See `JmapConnection.run`. */
@@ -152,9 +222,13 @@ export class MailboxContext {
 
   /** Whether the connection may see a message in `mailboxIds`. */
   async canSee(email: Pick<JmapEmail, "mailboxIds">): Promise<boolean> {
-    const folderId = await this.folderId();
-    return folderId === null || email.mailboxIds[folderId] === true;
+    return visibleIn(await this.folderId(), email);
   }
+}
+
+/** Whether a connection bound to `folderId` (null for the whole mailbox) may see a message. */
+function visibleIn(folderId: string | null, email: Pick<JmapEmail, "mailboxIds">): boolean {
+  return folderId === null || email.mailboxIds[folderId] === true;
 }
 
 /**
@@ -177,8 +251,8 @@ function addresses(list: JmapAddress[] | null | undefined): EmailAddress[] {
     .map(entry => entry.name ? { address: entry.email!, name: entry.name } : { address: entry.email! });
 }
 
-async function emailInfo(context: MailboxContext, email: JmapEmail): Promise<FastmailEmailInfo> {
-  const folderId = await context.folderId();
+/** A message's metadata as a connection bound to `folderId` sees it. */
+function emailInfo(folderId: string | null, email: JmapEmail): FastmailEmailInfo {
   const keywords = email.keywords ?? {};
   return {
     id: email.id,
@@ -240,45 +314,92 @@ function utcDate(value: string, field: string): string {
 }
 
 /**
- * The JMAP filter for a listing (`search` undefined) or search, or null when nothing on this
- * connection can match it: a folder connection asked about another folder.
+ * A listing or search: the JMAP filter Fastmail runs, and the same conditions tested here on a
+ * message, so a message a pending change moves, or marks, can be judged as it will be.
  */
-async function emailFilter(context: MailboxContext, search?: FastmailSearch): Promise<object | null> {
+type EmailQuery = {
+  /** The connection's bound folder, or null for the whole mailbox. */
+  folderId: string | null;
+  filter: object;
+  /** Whether `email` meets every condition this side can test: all but word searches. */
+  matches(email: JmapEmail): boolean;
+  /** Whether `matches` tests every condition, so it can find messages Fastmail's query can't yet. */
+  complete: boolean;
+};
+
+/**
+ * The query for a listing (`search` undefined) or search, or null when nothing on this connection
+ * can match it: a folder connection asked about another folder.
+ */
+async function emailQuery(context: MailboxContext, search?: FastmailSearch): Promise<EmailQuery | null> {
   const folderId = await context.folderId();
   const conditions: object[] = [];
+  const tests: ((email: JmapEmail) => boolean)[] = [];
+  const inFolder = (id: string) => {
+    conditions.push({ inMailbox: id });
+    tests.push(email => email.mailboxIds[id] === true);
+  };
   if (folderId !== null) {
     if (search?.folderId !== undefined && search.folderId !== folderId) return null;
-    conditions.push({ inMailbox: folderId });
+    inFolder(folderId);
   } else if (search === undefined) {
     const inbox = (await context.roles()).get("inbox");
     if (inbox === undefined) throw new Error("This Fastmail account has no Inbox.");
-    conditions.push({ inMailbox: inbox });
+    inFolder(inbox);
   } else if (search.folderId !== undefined) {
-    conditions.push({ inMailbox: search.folderId });
+    inFolder(context.folders.resolve(search.folderId));
   } else {
     // Gmail's default: Junk and Trash only when asked for by folder. A message also in another
     // folder is still found, as it is in that folder too.
     const roles = await context.roles();
     const hidden = ["junk", "trash"].flatMap(role => roles.get(role) ?? []);
-    if (hidden.length > 0) conditions.push({ inMailboxOtherThan: hidden });
+    if (hidden.length > 0) {
+      conditions.push({ inMailboxOtherThan: hidden });
+      tests.push(email => Object.keys(email.mailboxIds).some(id => email.mailboxIds[id] && !hidden.includes(id)));
+    }
   }
+  let complete = true;
   if (search !== undefined) {
     for (const field of ["text", "from", "to", "cc", "subject", "body"] as const) {
       const words = search[field]?.trim();
-      if (words) conditions.push({ [field]: words });
+      if (words) {
+        conditions.push({ [field]: words });
+        complete = false;
+      }
     }
-    if (search.after !== undefined) conditions.push({ after: utcDate(search.after, "after") });
-    if (search.before !== undefined) conditions.push({ before: utcDate(search.before, "before") });
-    if (search.hasAttachment !== undefined) conditions.push({ hasAttachment: search.hasAttachment });
+    if (search.after !== undefined) {
+      const after = utcDate(search.after, "after");
+      conditions.push({ after });
+      tests.push(email => Date.parse(email.receivedAt) >= Date.parse(after));
+    }
+    if (search.before !== undefined) {
+      const before = utcDate(search.before, "before");
+      conditions.push({ before });
+      tests.push(email => Date.parse(email.receivedAt) < Date.parse(before));
+    }
+    if (search.hasAttachment !== undefined) {
+      const wanted = search.hasAttachment;
+      conditions.push({ hasAttachment: wanted });
+      tests.push(email => (email.hasAttachment === true) === wanted);
+    }
     if (search.isUnread !== undefined) {
-      conditions.push(search.isUnread ? { notKeyword: "$seen" } : { hasKeyword: "$seen" });
+      const wanted = search.isUnread;
+      conditions.push(wanted ? { notKeyword: "$seen" } : { hasKeyword: "$seen" });
+      tests.push(email => (email.keywords?.$seen !== true) === wanted);
     }
     if (search.isFlagged !== undefined) {
-      conditions.push(search.isFlagged ? { hasKeyword: "$flagged" } : { notKeyword: "$flagged" });
+      const wanted = search.isFlagged;
+      conditions.push(wanted ? { hasKeyword: "$flagged" } : { notKeyword: "$flagged" });
+      tests.push(email => (email.keywords?.$flagged === true) === wanted);
     }
   }
-  // One condition per property, so two keyword tests can't overwrite each other.
-  return conditions.length === 1 ? conditions[0] : { operator: "AND", conditions };
+  return {
+    folderId,
+    // One condition per property, so two keyword tests can't overwrite each other.
+    filter: conditions.length === 1 ? conditions[0] : { operator: "AND", conditions },
+    matches: email => tests.every(test => test(email)),
+    complete,
+  };
 }
 
 const NEWEST_FIRST = [{ property: "receivedAt", isAscending: false }];
@@ -292,8 +413,47 @@ function describeQuery(search: FastmailSearch | undefined): string {
 
 // -- Cursors ----------------------------------------------------------------------------------
 
-/** Pages messages newest first, each page one JMAP request. */
-function emailCursor(context: MailboxContext, filter: object | null, query: string): Cursor<FastmailEmailEntry> {
+/** Newest first, as `compare` of a cursor wants it: negative when `a` lists first. */
+function byNewest(a: string, b: string): number {
+  return b.localeCompare(a);
+}
+
+/**
+ * The messages a pending change touches, as Fastmail has them now, that the change brings into
+ * `query`'s listing: ones Fastmail's own query can't find yet. Empty for a word search, which only
+ * Fastmail can run.
+ */
+async function joining(context: MailboxContext, query: EmailQuery, pending: readonly PendingAction[]): Promise<JmapEmail[]> {
+  const touched = pendingEmailIds(pending);
+  if (!query.complete || touched.length === 0) return [];
+  const results = await context.request(accountId => [
+    ["Email/get", { accountId, ids: touched, properties: SUMMARY_PROPERTIES }, "e"],
+  ]);
+  return (results.get("e") as GetResponse<JmapEmail>).list.filter(email => {
+    const folded = context.fold(email, pending);
+    return !(visibleIn(query.folderId, email) && query.matches(email))
+      && visibleIn(query.folderId, folded) && query.matches(folded);
+  });
+}
+
+/**
+ * Pages messages newest first, each page one JMAP request. Each message is shown as the session's
+ * pending changes leave it: one they take out of the listing is dropped, and one they bring in is
+ * served at its place.
+ */
+async function emailCursor(
+  context: MailboxContext, query: EmailQuery | null, description: string,
+): Promise<Cursor<FastmailEmailEntry>> {
+  let pending = context.pending();
+  // What Fastmail said of each row, folded again with what is pending as the row is served.
+  const raw = new Map<string, JmapEmail>();
+  const entry = (email: JmapEmail): FastmailEmailEntry[] => {
+    const folded = context.fold(email, pending);
+    if (query === null || !visibleIn(query.folderId, folded) || !query.matches(folded)) return [];
+    return [{ info: emailInfo(query.folderId, folded), email: new EmailImpl(context, email.id) }];
+  };
+  const joined = query === null ? [] : await joining(context, query, pending);
+  for (const email of joined) raw.set(email.id, email);
   // The walk can outlive the call that made it, so it holds its own approval-queue stub.
   const walk = context.queue.dup();
   return new OffsetCursor<FastmailEmailEntry>({
@@ -301,9 +461,9 @@ function emailCursor(context: MailboxContext, filter: object | null, query: stri
     remotePageSize: EMAIL_PAGE_SIZE,
     dispose: () => walk[Symbol.dispose](),
     fetchPage: async (position, limit) => {
-      if (filter === null) return [];
+      if (query === null) return [];
       const results = await context.request(accountId => [
-        ["Email/query", { accountId, filter, sort: NEWEST_FIRST, position, limit }, "q"],
+        ["Email/query", { accountId, filter: query.filter, sort: NEWEST_FIRST, position, limit }, "q"],
         ["Email/get", {
           accountId, "#ids": ref("q", "Email/query", "/ids"), properties: SUMMARY_PROPERTIES,
         }, "e"],
@@ -311,35 +471,87 @@ function emailCursor(context: MailboxContext, filter: object | null, query: stri
       const ids = (results.get("q") as { ids: string[] }).ids;
       const byId = new Map((results.get("e") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
       const emails = ids.flatMap(id => byId.get(id) ?? []);
-      return await Promise.all(emails.map(async email => ({
-        info: await emailInfo(context, email),
+      for (const email of emails) raw.set(email.id, email);
+      return emails.map(email => ({
+        info: emailInfo(query.folderId, email),
         email: new EmailImpl(context, email.id),
-      })));
+      }));
+    },
+    refresh: async () => {
+      pending = context.pending();
+    },
+    overlay: row => entry(raw.get(row.info.id)!),
+    inject: {
+      items: joined.flatMap(entry).toSorted((a, b) => byNewest(a.info.receivedAt, b.info.receivedAt)),
+      compare: (a, b) => byNewest(a.info.receivedAt, b.info.receivedAt),
+      revalidate: row => entry(raw.get(row.info.id)!)[0] ?? null,
+      identity: row => row.info.id,
+      // Each is a message read from Fastmail.
+      authorize: true,
     },
     authorizePage: (items, { terminal }) => context.observe({
       title: "Read Fastmail messages",
       description: terminal
-        ? `Looked for ${query}; there was no more.`
-        : `Read ${items.length} messages: ${query}.`,
+        ? `Looked for ${description}; there was no more.`
+        : `Read ${items.length} messages: ${description}.`,
     }, walk),
   });
 }
 
+/** Conversations newest first, by their newest visible message. */
+function byLatest(a: FastmailThreadEntry, b: FastmailThreadEntry): number {
+  return byNewest(a.info.latestReceivedAt, b.info.latestReceivedAt);
+}
+
+/** A conversation's messages as Fastmail has them, and the one a query matched, if any. */
+type RawThread = { members: JmapEmail[]; matchedId: string | null };
+
 /**
  * Pages conversations newest first. Fastmail finds the newest matching message of each
- * conversation; each conversation's summary covers the messages of it this connection can see.
+ * conversation; each conversation's summary covers the messages of it this connection can see,
+ * as the session's pending changes leave them. One whose matched message they take out of the
+ * listing is dropped, and one they bring a message of into it is served at its place.
  */
-function threadCursor(context: MailboxContext, filter: object | null, query: string): Cursor<FastmailThreadEntry> {
+async function threadCursor(
+  context: MailboxContext, query: EmailQuery | null, description: string,
+): Promise<Cursor<FastmailThreadEntry>> {
+  let pending = context.pending();
+  const raw = new Map<string, RawThread>();
+  const entry = (threadId: string): FastmailThreadEntry[] => {
+    const thread = raw.get(threadId)!;
+    if (query === null) return [];
+    const folded = thread.members.map(email => context.fold(email, pending));
+    const visible = folded.filter(email => visibleIn(query.folderId, email));
+    const matched = visible.find(email => email.id === thread.matchedId);
+    // A word search's other matches are Fastmail's to find; a complete query can test them all.
+    const keep = (matched !== undefined && query.matches(matched))
+      || (query.complete && visible.some(email => query.matches(email)));
+    if (!keep || visible.length === 0) return [];
+    return [{ info: threadInfo(threadId, visible), thread: new ThreadImpl(context, threadId) }];
+  };
+  const readThreads = async (threadIds: string[]) => {
+    if (threadIds.length === 0) return new Map<string, JmapEmail[]>();
+    const results = await context.request(accountId => [
+      ["Thread/get", { accountId, ids: threadIds }, "t"],
+      ["Email/get", {
+        accountId, "#ids": ref("t", "Thread/get", "/list/*/emailIds"), properties: SUMMARY_PROPERTIES,
+      }, "e"],
+    ]);
+    return membersOf(results);
+  };
+  const joined = query === null ? [] : await joining(context, query, pending);
+  const joinedThreads = await readThreads([...new Set(joined.map(email => email.threadId))]);
+  for (const [threadId, members] of joinedThreads) raw.set(threadId, { members, matchedId: null });
   const walk = context.queue.dup();
   return new OffsetCursor<FastmailThreadEntry>({
     pageSize: THREAD_PAGE_SIZE,
     remotePageSize: THREAD_PAGE_SIZE,
     dispose: () => walk[Symbol.dispose](),
     fetchPage: async (position, limit) => {
-      if (filter === null) return [];
+      if (query === null) return [];
       const results = await context.request(accountId => [
         ["Email/query", {
-          accountId, filter, sort: NEWEST_FIRST, collapseThreads: true, position, limit,
+          accountId, filter: query.filter, sort: NEWEST_FIRST, collapseThreads: true, position, limit,
         }, "q"],
         ["Email/get", {
           accountId, "#ids": ref("q", "Email/query", "/ids"), properties: SUMMARY_PROPERTIES,
@@ -351,17 +563,18 @@ function threadCursor(context: MailboxContext, filter: object | null, query: str
       ]);
       const ids = (results.get("q") as { ids: string[] }).ids;
       const matched = new Map((results.get("m") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
-      const threads = new Map((results.get("t") as GetResponse<{ id: string; emailIds: string[] }>).list
-        .map(thread => [thread.id, thread.emailIds]));
-      const emails = new Map((results.get("e") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
+      const members = membersOf(results);
       const entries: FastmailThreadEntry[] = [];
       for (const id of ids) {
         const match = matched.get(id);
         if (match === undefined) continue;
-        const members = (threads.get(match.threadId) ?? []).flatMap(emailId => emails.get(emailId) ?? []);
-        const visible: JmapEmail[] = [];
-        for (const email of members) if (await context.canSee(email)) visible.push(email);
-        // The message Fastmail matched is visible, even when it moved since the query.
+        // The message Fastmail matched is a member, even when it moved since the query.
+        const list = members.get(match.threadId) ?? [];
+        raw.set(match.threadId, {
+          members: list.some(email => email.id === match.id) ? list : [...list, match],
+          matchedId: match.id,
+        });
+        const visible = list.filter(email => visibleIn(query.folderId, email));
         entries.push({
           info: threadInfo(match.threadId, visible.length > 0 ? visible : [match]),
           thread: new ThreadImpl(context, match.threadId),
@@ -369,18 +582,143 @@ function threadCursor(context: MailboxContext, filter: object | null, query: str
       }
       return entries;
     },
+    refresh: async () => {
+      pending = context.pending();
+    },
+    overlay: row => entry(row.info.id),
+    inject: {
+      items: [...joinedThreads.keys()].flatMap(entry).toSorted(byLatest),
+      compare: byLatest,
+      revalidate: row => entry(row.info.id)[0] ?? null,
+      identity: row => row.info.id,
+      authorize: true,
+    },
     authorizePage: (items, { terminal }) => context.observe({
       title: "Read Fastmail conversations",
       description: terminal
-        ? `Looked for ${query}; there was no more.`
-        : `Read ${items.length} conversations: ${query}.`,
+        ? `Looked for ${description}; there was no more.`
+        : `Read ${items.length} conversations: ${description}.`,
     }, walk),
   });
 }
 
+/** Each conversation's messages, oldest first, from a `Thread/get` ("t") and `Email/get` ("e"). */
+function membersOf(results: Map<string, Record<string, unknown>>): Map<string, JmapEmail[]> {
+  const emails = new Map((results.get("e") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
+  return new Map((results.get("t") as GetResponse<{ id: string; emailIds: string[] }>).list
+    .map(thread => [thread.id, thread.emailIds.flatMap(id => emails.get(id) ?? [])]));
+}
+
+// -- Changes ----------------------------------------------------------------------------------
+
+/** How each message of a change is named to the approver: its subject and sender. */
+function summary(email: JmapEmail): string {
+  const from = addresses(email.from)[0]?.address ?? "unknown sender";
+  return `${email.subject || "(no subject)"} - from ${from}`;
+}
+
+/** The folders a change names, by ID, with their names, for the approver. */
+async function namesOf(context: MailboxContext, ids: string[]): Promise<Record<string, string>> {
+  const folders = await context.foldedFolders();
+  return Object.fromEntries(ids.map(id => [id, folders.find(folder => folder.id === id)?.name ?? id]));
+}
+
+/**
+ * A folder a change moves mail into or out of, by the ID the caller gave, checked to exist (a
+ * pending create counts). A created folder's provisional ID is kept until Fastmail has it.
+ */
+async function existingFolder(context: MailboxContext, folderId: string): Promise<Folder> {
+  const id = context.folders.resolve(folderId);
+  const folder = (await context.foldedFolders()).find(each => each.id === id);
+  if (folder === undefined) throw new Error(`This Fastmail mailbox has no folder ${folderId}.`);
+  return folder;
+}
+
+function wholeMailboxOnly(method: string): Error {
+  return new Error(`${method} needs a connection to the whole Fastmail mailbox, not one folder.`);
+}
+
+/** What a message change does, given the messages it is to change, as the session sees them now. */
+type MessageChange =
+  | { kind: "markRead" | "flag"; set: boolean }
+  | { kind: "archive" | "trash" }
+  | { kind: "file"; operation: "move" | "add" | "remove"; folderId: string };
+
+/**
+ * Submits `change` for `emails`, which the connection can see, folded with what is pending.
+ * Messages it would not change are left out, and nothing is submitted when none is left.
+ */
+async function submitChange(context: MailboxContext, emails: JmapEmail[], change: MessageChange): Promise<void> {
+  const folderId = await context.folderId();
+  if ("set" in change) {
+    const keyword = change.kind === "markRead" ? "$seen" : "$flagged";
+    const targets = emails.filter(email => (email.keywords?.[keyword] === true) !== change.set);
+    if (targets.length === 0) return;
+    await context.submit(change.kind, {
+      emailIds: targets.map(email => email.id), summaries: targets.map(summary), set: change.set,
+    });
+    return;
+  }
+  const roles = await context.roles();
+  let payload: Omit<FolderChange, "emailIds" | "summaries" | "folderNames">;
+  let targets = emails;
+  if (change.kind === "archive") {
+    const archive = roles.get("archive");
+    if (archive === undefined) throw new Error("This Fastmail account has no Archive folder.");
+    // From the Inbox on a whole mailbox; from the bound folder on a folder connection.
+    const from = folderId ?? roles.get("inbox");
+    if (from === undefined) throw new Error("This Fastmail account has no Inbox.");
+    if (from === archive) throw new Error("This folder is the Archive folder: its mail is archived already.");
+    targets = emails.filter(email => email.mailboxIds[from] === true);
+    payload = { operation: "archive", add: archive, remove: [from] };
+  } else if (change.kind === "trash") {
+    const trash = roles.get("trash");
+    if (trash === undefined) throw new Error("This Fastmail account has no Trash folder.");
+    targets = emails.filter(email => Object.keys(email.mailboxIds).some(id => email.mailboxIds[id] && id !== trash));
+    payload = { operation: "trash", add: trash, remove: "all" };
+  } else if ("folderId" in change) {
+    const folder = await existingFolder(context, change.folderId);
+    const id = folder.id;
+    if (change.operation === "move") {
+      targets = emails.filter(email => Object.keys(email.mailboxIds).some(each => email.mailboxIds[each] && each !== id)
+        || email.mailboxIds[id] !== true);
+      payload = { operation: "move", add: id, remove: "all" };
+    } else if (change.operation === "add") {
+      targets = emails.filter(email => email.mailboxIds[id] !== true);
+      payload = { operation: "add", add: id, remove: [] };
+    } else {
+      targets = emails.filter(email => email.mailboxIds[id] === true);
+      const only = targets.filter(email => Object.keys(email.mailboxIds).filter(each => email.mailboxIds[each]).length === 1);
+      if (only.length > 0) {
+        throw new Error(`${only.length === 1 ? "A message is" : `${only.length} messages are`} in no other `
+          + "folder, so it can't be taken out of this one: move it instead.");
+      }
+      payload = { operation: "remove", add: null, remove: [id] };
+    }
+  } else {
+    throw new Error(`Unknown change ${change.kind}.`);
+  }
+  if (targets.length === 0) return;
+  const named = [...(payload.add === null ? [] : [payload.add]), ...(payload.remove === "all" ? [] : payload.remove)];
+  await context.submit(change.kind, {
+    ...payload,
+    emailIds: targets.map(email => email.id),
+    summaries: targets.map(summary),
+    folderNames: await namesOf(context, named),
+  });
+}
+
+/** A folder name a user could type, checked as Fastmail would take it. */
+function folderName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed === "" || trimmed.length > 255) throw new Error("A Fastmail folder name must be 1 to 255 characters.");
+  if ([...trimmed].some(char => char === "/" || char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)) throw new Error("A Fastmail folder name can't hold a slash or a control character.");
+  return trimmed;
+}
+
 // -- Capabilities -----------------------------------------------------------------------------
 
-/** Read access to the messages a connection can see: the whole mailbox, or one folder. */
+/** Read access to the messages a connection can see, and changes to them: the whole mailbox, or one folder. */
 @validateRpc()
 export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSession {
   protected readonly context: MailboxContext;
@@ -433,19 +771,19 @@ export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSessio
 
   /** Making a cursor discloses nothing; each page authorizes its own read. */
   async listThreads(): Promise<Cursor<FastmailThreadEntry>> {
-    return threadCursor(this.context, await emailFilter(this.context), describeQuery(undefined));
+    return await threadCursor(this.context, await emailQuery(this.context), describeQuery(undefined));
   }
 
   async searchThreads(search: FastmailSearch): Promise<Cursor<FastmailThreadEntry>> {
-    return threadCursor(this.context, await emailFilter(this.context, search), describeQuery(search));
+    return await threadCursor(this.context, await emailQuery(this.context, search), describeQuery(search));
   }
 
   async listEmails(): Promise<Cursor<FastmailEmailEntry>> {
-    return emailCursor(this.context, await emailFilter(this.context), describeQuery(undefined));
+    return await emailCursor(this.context, await emailQuery(this.context), describeQuery(undefined));
   }
 
   async searchEmails(search: FastmailSearch): Promise<Cursor<FastmailEmailEntry>> {
-    return emailCursor(this.context, await emailFilter(this.context, search), describeQuery(search));
+    return await emailCursor(this.context, await emailQuery(this.context, search), describeQuery(search));
   }
 
   /** A message ID is unguessable, so opening one discloses nothing; its reads authorize themselves. */
@@ -462,17 +800,66 @@ export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSessio
   }
 }
 
-/** A whole mailbox: the scoped session's reads, and its folders. */
+/** A whole mailbox: the scoped session's reads and changes, and its folders. */
 @validateRpc()
 export class MailboxSessionImpl extends ScopedSessionImpl implements FastmailMailboxSession {
   async listFolders(): Promise<FastmailFolder[]> {
-    const all = await readFolders(this.context.connection);
-    const folders = all.map(folder => ({ ...folder, path: folderNames(all, folder).join("/") })).toSorted((a, b) => a.path.localeCompare(b.path));
+    const all = await this.context.foldedFolders();
+    const folders = all.map(folder => ({ ...folder, path: folderNames(all, folder).join("/") }))
+      .toSorted((a, b) => a.path.localeCompare(b.path));
     await this.context.observe({
       title: "List Fastmail folders",
       description: `Read the ${folders.length} folders of the connected Fastmail mailbox.`,
     });
     return folders;
+  }
+
+  async createFolder(name: string, parentId?: string): Promise<FastmailFolder> {
+    const wanted = folderName(name);
+    const folders = await this.context.foldedFolders();
+    const parent = parentId === undefined ? null : await existingFolder(this.context, parentId);
+    if (folders.some(folder => folder.parentId === (parent?.id ?? null) && folder.name === wanted)) {
+      throw new Error(`${parent === null ? "The top level" : `The folder ${parent.name}`} already has a folder named ${wanted}.`);
+    }
+    const provisional = this.context.folders.allocate(provisionalFolderId, { kind: "folder" });
+    const parentPath = parent === null ? null : folderNames(folders, parent).join("/");
+    await this.context.submit("folderCreate", { ref: provisional, name: wanted, parentId: parent?.id ?? null, parentPath });
+    await this.context.observe({
+      title: "Create a Fastmail folder",
+      description: "Read where the new folder sits.",
+    });
+    return {
+      id: provisional, name: wanted, path: parentPath === null ? wanted : `${parentPath}/${wanted}`, role: null,
+      parentId: parent?.id ?? null, totalEmails: 0, unreadEmails: 0,
+    };
+  }
+
+  async renameFolder(folderId: string, name: string): Promise<FastmailFolder> {
+    const wanted = folderName(name);
+    const folder = await existingFolder(this.context, folderId);
+    if (folder.role !== null) throw new Error(`Fastmail's own ${folder.name} folder can't be renamed.`);
+    const folders = await this.context.foldedFolders();
+    if (folders.some(each => each.id !== folder.id && each.parentId === folder.parentId && each.name === wanted)) {
+      throw new Error(`There is already a folder named ${wanted} beside it.`);
+    }
+    await this.context.submit("folderRename", { folderId: folder.id, name: wanted, oldName: folder.name });
+    const renamed = { ...folder, name: wanted };
+    const path = folderNames(folders.map(each => each.id === folder.id ? renamed : each), renamed).join("/");
+    await this.context.observe({
+      title: "Rename a Fastmail folder",
+      description: "Read the renamed folder's place and counts.",
+    });
+    return { ...renamed, path };
+  }
+
+  async deleteFolder(folderId: string): Promise<void> {
+    const folder = await existingFolder(this.context, folderId);
+    if (folder.role !== null) throw new Error(`Fastmail's own ${folder.name} folder can't be deleted.`);
+    const folders = await this.context.foldedFolders();
+    if (folder.totalEmails > 0 || folders.some(each => each.parentId === folder.id)) {
+      throw new Error(`The folder ${folder.name} isn't empty: move its messages and folders out first.`);
+    }
+    await this.context.submit("folderDelete", { folderId: folder.id, name: folder.name });
   }
 }
 
@@ -489,7 +876,7 @@ class ThreadImpl extends RpcTarget implements FastmailThread {
   }
 
   /**
-   * Its visible messages, oldest first.
+   * Its visible messages, oldest first, as the session's pending changes leave them.
    * @throws When the connection can see none of them.
    */
   async visible(): Promise<JmapEmail[]> {
@@ -499,12 +886,11 @@ class ThreadImpl extends RpcTarget implements FastmailThread {
         accountId, "#ids": ref("t", "Thread/get", "/list/*/emailIds"), properties: SUMMARY_PROPERTIES,
       }, "e"],
     ]);
-    const thread = (results.get("t") as GetResponse<{ id: string; emailIds: string[] }>).list[0];
-    const emails = new Map((results.get("e") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
+    const pending = this.#context.pending();
     const visible: JmapEmail[] = [];
-    for (const id of thread?.emailIds ?? []) {
-      const email = emails.get(id);
-      if (email !== undefined && await this.#context.canSee(email)) visible.push(email);
+    for (const email of membersOf(results).get(this.#id) ?? []) {
+      const folded = this.#context.fold(email, pending);
+      if (await this.#context.canSee(folded)) visible.push(folded);
     }
     if (visible.length === 0) throw new Error("This connection can't see that Fastmail conversation.");
     return visible;
@@ -521,15 +907,69 @@ class ThreadImpl extends RpcTarget implements FastmailThread {
 
   async emails(): Promise<FastmailEmailEntry[]> {
     const visible = await this.visible();
-    const entries = await Promise.all(visible.map(async email => ({
-      info: await emailInfo(this.#context, email),
+    const folderId = await this.#context.folderId();
+    const entries = visible.map(email => ({
+      info: emailInfo(folderId, email),
       email: new EmailImpl(this.#context, email.id),
-    })));
+    }));
     await this.#context.observe({
       title: "Read a Fastmail conversation",
       description: `Read the ${entries.length} messages of a conversation.`,
     });
     return entries;
+  }
+
+  /**
+   * The visible messages up to and including `lastEmailId`, by when they arrived; all of them
+   * without it.
+   */
+  async #through(lastEmailId: string | undefined): Promise<JmapEmail[]> {
+    const visible = await this.visible();
+    if (lastEmailId === undefined) return visible;
+    const last = visible.find(email => email.id === lastEmailId);
+    if (last === undefined) throw new Error("lastEmailId names no message of this conversation this connection can see.");
+    return visible.filter(email => email.receivedAt <= last.receivedAt);
+  }
+
+  async archive(lastEmailId?: string): Promise<void> {
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "archive" });
+  }
+
+  async trash(lastEmailId?: string): Promise<void> {
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "trash" });
+  }
+
+  async markRead(lastEmailId?: string): Promise<void> {
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "markRead", set: true });
+  }
+
+  async markUnread(lastEmailId?: string): Promise<void> {
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "markRead", set: false });
+  }
+
+  async flag(lastEmailId?: string): Promise<void> {
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "flag", set: true });
+  }
+
+  async unflag(lastEmailId?: string): Promise<void> {
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "flag", set: false });
+  }
+
+  async moveToFolder(folderId: string, lastEmailId?: string): Promise<void> {
+    await this.#file("moveToFolder", "move", folderId, lastEmailId);
+  }
+
+  async addToFolder(folderId: string, lastEmailId?: string): Promise<void> {
+    await this.#file("addToFolder", "add", folderId, lastEmailId);
+  }
+
+  async removeFromFolder(folderId: string, lastEmailId?: string): Promise<void> {
+    await this.#file("removeFromFolder", "remove", folderId, lastEmailId);
+  }
+
+  async #file(method: string, operation: "move" | "add" | "remove", folderId: string, lastEmailId?: string) {
+    if (await this.#context.folderId() !== null) throw wholeMailboxOnly(method);
+    await submitChange(this.#context, await this.#through(lastEmailId), { kind: "file", operation, folderId });
   }
 }
 
@@ -546,7 +986,8 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
   }
 
   /**
-   * Reads the message's `properties`, checking the connection can see it now.
+   * Reads the message's `properties`, as the session's pending changes leave it, checking the
+   * connection can see it now.
    * @throws When it doesn't exist or the connection can't see it.
    */
   async read(properties: string[], options: Record<string, unknown> = {}): Promise<JmapEmail & Record<string, unknown>> {
@@ -555,7 +996,8 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
         accountId, ids: [this.#id], properties: [...new Set([...properties, "mailboxIds"])], ...options,
       }, "e"],
     ]);
-    const email = (results.get("e") as GetResponse<JmapEmail & Record<string, unknown>>).list[0];
+    const found = (results.get("e") as GetResponse<JmapEmail & Record<string, unknown>>).list[0];
+    const email = found === undefined ? undefined : this.#context.fold(found);
     if (email === undefined || !await this.#context.canSee(email)) {
       throw new Error("This connection can't see that Fastmail message.");
     }
@@ -563,7 +1005,7 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
   }
 
   async getMetadata(): Promise<FastmailEmailInfo> {
-    const info = await emailInfo(this.#context, await this.read(SUMMARY_PROPERTIES));
+    const info = emailInfo(await this.#context.folderId(), await this.read(SUMMARY_PROPERTIES));
     await this.#context.observe({
       title: "Read a Fastmail message",
       description: "Read the details of a message.",
@@ -629,6 +1071,35 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
       description: `Listed the ${entries.length} attachments of a message.`,
     });
     return entries;
+  }
+
+  // A change reads the message to know what it changes; it returns nothing, so it observes nothing.
+  async #change(change: MessageChange): Promise<void> {
+    await submitChange(this.#context, [await this.read(SUMMARY_PROPERTIES)], change);
+  }
+
+  async archive(): Promise<void> { await this.#change({ kind: "archive" }); }
+  async trash(): Promise<void> { await this.#change({ kind: "trash" }); }
+  async markRead(): Promise<void> { await this.#change({ kind: "markRead", set: true }); }
+  async markUnread(): Promise<void> { await this.#change({ kind: "markRead", set: false }); }
+  async flag(): Promise<void> { await this.#change({ kind: "flag", set: true }); }
+  async unflag(): Promise<void> { await this.#change({ kind: "flag", set: false }); }
+
+  async moveToFolder(folderId: string): Promise<void> {
+    await this.#file("moveToFolder", "move", folderId);
+  }
+
+  async addToFolder(folderId: string): Promise<void> {
+    await this.#file("addToFolder", "add", folderId);
+  }
+
+  async removeFromFolder(folderId: string): Promise<void> {
+    await this.#file("removeFromFolder", "remove", folderId);
+  }
+
+  async #file(method: string, operation: "move" | "add" | "remove", folderId: string) {
+    if (await this.#context.folderId() !== null) throw wholeMailboxOnly(method);
+    await this.#change({ kind: "file", operation, folderId });
   }
 
   /** For an attachment of this message. */

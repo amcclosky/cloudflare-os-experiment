@@ -4,12 +4,18 @@
 import { DurableObject, RpcStub, WorkerEntrypoint } from "cloudflare:workers";
 import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
 import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
+import { ActionJournal, type BoundActionSet, type TaggedAction } from "@gadgets/gatekeeper-kit/actions";
+import { ProvisionalIds } from "@gadgets/gatekeeper-kit/simulation";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import type {
   AccountDescription,
+  ActionKind,
   AgentCatalog,
+  ApplyActionsResult,
   ApprovalQueue,
+  BranchView,
   Gatekeeper,
+  GitCache,
   GatekeeperConnectCallback,
   GatekeeperConnectOptions,
   GatekeeperUser,
@@ -39,6 +45,7 @@ import {
 } from "./session.js";
 import type { AccountProps } from "./account.js";
 import { connectUrl } from "./connect.js";
+import { DECLARED_ACTIONS, isProvisionalFolder, type ActionHost, type Actions } from "./actions.js";
 
 /** Describes the Fastmail service. */
 export function describeFastmailVendor(): VendorDescription {
@@ -48,7 +55,7 @@ export function describeFastmailVendor(): VendorDescription {
     logo: FASTMAIL_ICON,
     color: "#e6f0fa",
     tagline: "Email",
-    description: "Read your Fastmail mail, connected with an API token you create in Fastmail.",
+    description: "Read and organize your Fastmail mail, connected with an API token you create in Fastmail.",
   };
 }
 
@@ -64,14 +71,28 @@ type FastmailVerifierApi = GatekeeperUserVerifier & { getPrimaryMailAccountId():
 @validateRpc()
 export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, MailboxProps>
   implements Gatekeeper<FastmailScopedSession> {
+  // A fresh account stub per request: sessions and applies can outlive the call that made them.
+  readonly #connection = new JmapConnection(() => {
+    const { FastmailAccount } = this.ctx.exports;
+    return FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId));
+  });
+
+  readonly #host: ActionHost = {
+    connection: this.#connection,
+    folders: new ProvisionalIds<string>(this.ctx.storage.kv, { namespace: "folders:", isProvisional: isProvisionalFolder }),
+  };
+
+  readonly #actions: BoundActionSet<Actions> = DECLARED_ACTIONS.bind(
+    new ActionJournal<TaggedAction<Actions>>(this.ctx.storage.kv, { namespace: "actions" }), this.#host);
+
   async describe(): Promise<ResourceDescription> {
     const { folderPath } = this.ctx.props;
     return {
       url: mailboxUrl({ folderPath }),
       title: folderPath ? `Fastmail folder ${folderPath.join("/")}` : "Fastmail mailbox",
       snippet: folderPath
-        ? "Read the mail in one Fastmail folder."
-        : "Read the mail in a Fastmail mailbox.",
+        ? "Read and tidy the mail in one Fastmail folder."
+        : "Read and organize the mail in a Fastmail mailbox.",
       suggestedBindingName: folderPath ? "FASTMAIL_FOLDER" : "FASTMAIL",
       // A folder connection gets no folder listing, as a Gmail label binding gets no label one.
       tsType: folderPath ? "FastmailScopedSession" : "FastmailMailboxSession",
@@ -82,24 +103,22 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
     return TYPES;
   }
 
-  /** Read only: no actions. */
-  async getAutoApprovableActions(): Promise<[]> {
-    return [];
+  async getAutoApprovableActions(): Promise<ActionKind[]> {
+    return this.#actions.autoApprovableKinds();
   }
 
   async getAgentCatalog(): Promise<AgentCatalog | null> {
     return null;
   }
 
-  async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<FastmailScopedSession> {
+  async startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<FastmailScopedSession> {
     const queue = approvalQueue.dup();
     try {
-      const { FastmailAccount } = this.ctx.exports;
       const context = new MailboxContext({
-        // A fresh stub per read: the session can outlive the call that opened it.
-        connection: new JmapConnection(
-          () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId))),
+        connection: this.#connection,
         queue,
+        actions: await this.#actions.session(queue, branch),
+        folders: this.#host.folders,
         folderId: reader => this.#folderId(reader),
         convertPdf: pdfConverter(this.env, FASTMAIL_PDF),
       });
@@ -162,12 +181,22 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
   /** Compatibility only: there is no observer state to remove. */
   async removeObserver(_id: string): Promise<void> {}
 
-  rejectAction(action: number): Promise<void> {
-    throw new Error(`Fastmail has no actions yet (${action}).`);
+  /** Applied under the account pinned at connect, which every action is fenced to. */
+  async applyActions(branch: BranchView, actions: number[], _cache: RpcStub<GitCache>): Promise<ApplyActionsResult> {
+    return await this.#actions.applyList(branch, actions, { generation: await this.#connection.accountId() });
   }
 
+  stageActions(branch: BranchView, actions: number[]): Promise<void> {
+    return this.#actions.stageList(branch, actions);
+  }
+
+  rejectAction(action: number) {
+    return this.#actions.rejectAction(action);
+  }
+
+  /** No action is described as revertible, so the Workshop never asks. */
   revertAction(action: number): Promise<void> {
-    throw new Error(`Fastmail has no actions yet (${action}).`);
+    throw new Error(`Fastmail changes can't be reverted (${action}).`);
   }
 }
 

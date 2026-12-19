@@ -93,6 +93,9 @@ export class FakeFastmail {
   onDownload?: () => void;
   /** The filter each Email/query received. */
   readonly filters: unknown[] = [];
+  /** Whether the session reports the mail account read only, as a read-only token's might. */
+  readOnly = false;
+  #nextMailbox = 1;
 
   install(): this {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
@@ -136,7 +139,7 @@ export class FakeFastmail {
       return json({
         username: owner.username,
         capabilities: Object.fromEntries(capabilities.map(name => [name, {}])),
-        accounts: { [owner.accountId]: { name: owner.username, isReadOnly: false } },
+        accounts: { [owner.accountId]: { name: owner.username, isReadOnly: this.readOnly } },
         primaryAccounts: capabilities.includes(MAIL) ? { [MAIL]: owner.accountId } : {},
         apiUrl: API_URL,
         downloadUrl: `${DOWNLOAD}{accountId}/{blobId}/{name}?type={type}`,
@@ -224,6 +227,57 @@ export class FakeFastmail {
             return members.length === 0 ? [] : [{ id, emailIds: members.map(email => email.id) }];
           }),
         };
+      case "Email/set": {
+        const notUpdated: Record<string, { type: string }> = {};
+        for (const [id, patch] of Object.entries(args.update as Record<string, Record<string, unknown>>)) {
+          const email = store.emails.find(each => each.id === id);
+          if (email === undefined) {
+            notUpdated[id] = { type: "notFound" };
+            continue;
+          }
+          const mailboxes = new Set(email.mailboxIds);
+          const keywords = new Set(email.keywords ?? []);
+          for (const [path, value] of Object.entries(patch)) {
+            if (path === "mailboxIds") {
+              mailboxes.clear();
+              for (const each of Object.keys(value as object)) mailboxes.add(each);
+              continue;
+            }
+            const [property, key] = path.split("/");
+            const target = property === "mailboxIds" ? mailboxes : keywords;
+            if (value === true) target.add(key!);
+            else target.delete(key!);
+          }
+          if ([...mailboxes].some(each => !store.mailboxes.some(mailbox => mailbox.id === each))) {
+            notUpdated[id] = { type: "invalidProperties" };
+            continue;
+          }
+          email.mailboxIds = [...mailboxes];
+          email.keywords = [...keywords];
+        }
+        return { notUpdated };
+      }
+      case "Mailbox/set": {
+        const created: Record<string, { id: string }> = {};
+        const notUpdated: Record<string, { type: string }> = {};
+        const notDestroyed: Record<string, { type: string }> = {};
+        for (const [key, value] of Object.entries((args.create ?? {}) as Record<string, { name: string; parentId: string | null }>)) {
+          const id = `mb-new-${this.#nextMailbox++}`;
+          store.mailboxes.push({ id, name: value.name, parentId: value.parentId, role: null });
+          created[key] = { id };
+        }
+        for (const [id, patch] of Object.entries((args.update ?? {}) as Record<string, { name: string }>)) {
+          const mailbox = store.mailboxes.find(each => each.id === id);
+          if (mailbox === undefined) notUpdated[id] = { type: "notFound" };
+          else mailbox.name = patch.name;
+        }
+        for (const id of (args.destroy ?? []) as string[]) {
+          if (args.onDestroyRemoveEmails !== false) throw new Error("The fake only destroys folders keeping their mail.");
+          if (store.emails.some(email => email.mailboxIds.includes(id))) notDestroyed[id] = { type: "mailboxHasEmail" };
+          else store.mailboxes = store.mailboxes.filter(mailbox => mailbox.id !== id);
+        }
+        return { created, notUpdated, notDestroyed };
+      }
       case "Identity/get":
         return { list: store.identities.map((identity, index) => ({ id: `id${index}`, ...identity })) };
       default:
