@@ -37,19 +37,15 @@ export interface RouterRoute {
 
 /**
  * The Amp login bridge (`packages/amp-login`): lets an Amp orb of an allowed project sign in to the
- * deployment as one dedicated account, with no stored secret on the Amp side. The router answers on
- * `routerDomain` as well, behind its own Access application whose only login method is the bridge,
- * and the Workshop accepts that application's tokens beside the main one's.
+ * deployment as one dedicated account, with no stored secret on the Amp side. The bridge is a login
+ * method of the deployment's own Access application, so the account signs in on the public origin,
+ * where every Gatekeeper's connect flow and its handoff live.
  */
 export interface AmpLoginConfig {
   /** The bridge Worker's name. */
   name: string;
   /** The bridge's own hostname. Public: it verifies every caller itself. */
   loginDomain: string;
-  /** The second router hostname, which the Amp account signs in on. */
-  routerDomain: string;
-  /** AUD tag of the Access application on `routerDomain`. */
-  audience: string;
   /** The Amp account's email: the one identity the bridge asserts. */
   email: string;
   /** Who may sign in: orbs of each project, and only threads of `userIds` when set. */

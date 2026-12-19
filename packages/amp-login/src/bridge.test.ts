@@ -4,7 +4,7 @@ import { generateSigningKey, s256, signRs256, verifyRs256, type Claims, type Sig
 
 const config: BridgeConfig = {
   origin: "https://amp-login.example.com",
-  routerOrigin: "https://os-amp.example.com",
+  routerOrigin: "https://os.example.com",
   accessTeam: "https://team.cloudflareaccess.com",
   clientId: "cloudflare-access",
   clientSecret: "s3cret-value",
@@ -103,7 +103,7 @@ describe("the full login", () => {
     const { url } = await exchanged.json<{ url: string }>();
 
     const { started, back, tokenResponse } = await login(url, { pkce: true });
-    expect(started.headers.get("Location")).toBe("https://os-amp.example.com/workspaces/abc");
+    expect(started.headers.get("Location")).toBe("https://os.example.com/workspaces/abc");
     expect(back.origin + back.pathname).toBe(CALLBACK);
     expect(back.searchParams.get("state")).toBe("access-state");
     expect(tokenResponse.status).toBe(200);
@@ -121,7 +121,7 @@ describe("the full login", () => {
     for (const next of ["//evil.example.com/x", "https://evil.example.com", "/\\evil.example.com"]) {
       const { url } = await (await exchange(await signRs256(orbClaims(), amp), { next })).json<{ url: string }>();
       const started = await handle(new Request(url), config, deps);
-      expect(started.headers.get("Location")).toBe("https://os-amp.example.com/");
+      expect(started.headers.get("Location")).toBe("https://os.example.com/");
     }
   });
 });

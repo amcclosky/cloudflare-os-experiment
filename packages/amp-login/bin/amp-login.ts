@@ -65,8 +65,8 @@ for (let hop = 0; hop < 20; hop++) {
     console.log(token);
     process.exit(0);
   }
-  // Access's login page sends a browser on to the bridge with a script (instant auth with PKCE),
-  // not a redirect: follow its link to the bridge's /authorize, and no other.
+  // Access's login page offers each login method as a link (and with only one, follows it by script):
+  // follow the link to the bridge's /authorize, and no other.
   const page = response.status === 200 && new URL(url).pathname.startsWith("/cdn-cgi/access/login/")
     ? await response.text() : "";
   const authorize = new RegExp(`href="(${origin.replaceAll(".", "\\.")}/authorize\\?[^"]+)"`).exec(page)?.[1];

@@ -758,21 +758,16 @@ const withAmpLogin = variant((config) => {
   config.ampLogin = {
     name: "acme-cloudflare-os-amp-login",
     loginDomain: "amp-login.example.com",
-    routerDomain: "os-amp.example.com",
-    audience: "amp-audience",
     email: "amp@example.com",
     allow: [{ workspaceId: "ws-1", projectId: "proj-1" }],
   };
 });
 
-test("puts the Amp account's hostname behind its own Access application, and the bridge on its own", async () => {
+test("puts the bridge on its own hostname and lands the Amp account on the public origin", async () => {
   const generated = generateConfigs(withAmpLogin, await baseConfigs(), catalog);
-  assert.deepEqual(generated.router.routes, [
-    { pattern: "os.example.com", custom_domain: true },
-    { pattern: "os-amp.example.com", custom_domain: true },
-  ]);
-  // The Workshop must accept the Amp application's tokens, and still the main one's.
-  assert.equal(generated.workshop.vars!.CF_ACCESS_AUD, "access-audience,amp-audience");
+  // The account signs in through the deployment's own Access application, on its own hostname.
+  assert.deepEqual(generated.router.routes, [{ pattern: "os.example.com", custom_domain: true }]);
+  assert.equal(generated.workshop.vars!.CF_ACCESS_AUD, "access-audience");
   const bridge = generated.ampLogin!;
   assert.equal(bridge.name, "acme-cloudflare-os-amp-login");
   assert.deepEqual(bridge.routes, [{ pattern: "amp-login.example.com", custom_domain: true }]);
@@ -780,26 +775,24 @@ test("puts the Amp account's hostname behind its own Access application, and the
   assert.equal(bridge.preview_urls, false);
   assert.deepEqual(bridge.vars, {
     AMP_LOGIN_ORIGIN: "https://amp-login.example.com",
-    AMP_LOGIN_ROUTER_ORIGIN: "https://os-amp.example.com",
+    AMP_LOGIN_ROUTER_ORIGIN: "https://os.example.com",
     AMP_LOGIN_ACCESS_TEAM: "https://acme.cloudflareaccess.com",
     AMP_LOGIN_CLIENT_ID: "cloudflare-access",
     AMP_LOGIN_EMAIL: "amp@example.com",
     AMP_LOGIN_ALLOW: JSON.stringify([{ workspaceId: "ws-1", projectId: "proj-1" }]),
   });
   // Without the block, nothing of it is generated.
-  const plain = generateConfigs(validConfig, await baseConfigs(), catalog);
-  assert.equal(plain.ampLogin, undefined);
-  assert.equal(plain.workshop.vars!.CF_ACCESS_AUD, "access-audience");
+  assert.equal(generateConfigs(validConfig, await baseConfigs(), catalog).ampLogin, undefined);
 });
 
-test("refuses an Amp login that would share a hostname, an audience or an administrator", () => {
+test("refuses an Amp login on the router's hostname, as an administrator, or in its old form", () => {
   const amp = (mutate: (amp: Record<string, any>) => void) => variant((config) => {
     config.ampLogin = structuredClone(withAmpLogin.ampLogin);
     mutate(config.ampLogin);
   });
-  assert.throws(() => validateConfig(amp((a) => { a.routerDomain = "os.example.com"; })), /must all differ/);
-  assert.throws(() => validateConfig(amp((a) => { a.loginDomain = a.routerDomain; })), /must all differ/);
-  assert.throws(() => validateConfig(amp((a) => { a.audience = "access-audience"; })), /its own Access application/);
+  assert.throws(() => validateConfig(amp((a) => { a.loginDomain = "os.example.com"; })), /not the router's/);
+  assert.throws(() => validateConfig(amp((a) => { a.routerDomain = "os-amp.example.com"; })), /are gone/);
+  assert.throws(() => validateConfig(amp((a) => { a.audience = "amp-audience"; })), /are gone/);
   assert.throws(() => validateConfig(amp((a) => { a.email = "admin@example.com"; })), /not an administrator/);
   assert.throws(() => validateConfig(amp((a) => { a.allow = []; })), /ampLogin\.allow/);
   assert.throws(() => validateConfig(amp((a) => { a.allow = [{ workspaceId: "ws-1" }]; })), /ampLogin\.allow/);

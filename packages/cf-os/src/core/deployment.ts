@@ -472,26 +472,25 @@ function deployedWorkerNames(config: DeploymentConfig): string[] {
 }
 
 /**
- * Checks the `ampLogin` block, when there is one. Its hostnames must differ from each other and from
- * the router's own: the bridge's is public, and the Amp account's must sit behind an Access
- * application of its own, so the Workshop can tell the two applications' tokens apart by audience.
+ * Checks the `ampLogin` block, when there is one. The bridge's hostname is public, so it must not be
+ * the router's, which Access protects.
  */
 function validateAmpLogin(config: DeploymentConfig, hostnamePattern: RegExp): void {
   const amp = config.ampLogin;
   if (amp === undefined) return;
   if (!amp || typeof amp !== "object" || Array.isArray(amp)) throw new Error("ampLogin must be an object.");
-  for (const key of ["name", "loginDomain", "routerDomain", "audience", "email"] as const) {
+  // Keys of the block's first form, when the account signed in on a second hostname: ignoring them
+  // would leave an operator believing that hostname is still served.
+  if ("routerDomain" in amp || "audience" in amp) {
+    throw new Error("ampLogin.routerDomain and ampLogin.audience are gone: the Amp account signs in on the public " +
+      "origin, through its Access application. Remove them, and the Access application they named.");
+  }
+  for (const key of ["name", "loginDomain", "email"] as const) {
     if (typeof amp[key] !== "string" || !amp[key]) throw new Error(`Missing required deployment value: ampLogin.${key}`);
   }
-  for (const key of ["loginDomain", "routerDomain"] as const) {
-    if (!hostnamePattern.test(amp[key])) throw new Error(`ampLogin.${key} must be a lowercase hostname.`);
-  }
-  const hosts = [amp.loginDomain, amp.routerDomain, config.workers.router.route.customDomain];
-  if (new Set(hosts).size !== hosts.length) {
-    throw new Error("ampLogin.loginDomain, ampLogin.routerDomain and the router's customDomain must all differ.");
-  }
-  if (amp.audience !== amp.audience.trim() || amp.audience.includes(",") || amp.audience === config.access.audience) {
-    throw new Error("ampLogin.audience must be the AUD tag of its own Access application, not access.audience.");
+  if (!hostnamePattern.test(amp.loginDomain)) throw new Error("ampLogin.loginDomain must be a lowercase hostname.");
+  if (`https://${amp.loginDomain}` === publicOrigin(config)) {
+    throw new Error("ampLogin.loginDomain must be a hostname of its own, not the router's.");
   }
   if (!/^[^@\s]+@[^@\s]+$/.test(amp.email) || config.access.admins.includes(amp.email)) {
     throw new Error("ampLogin.email must be an email address, and not an administrator's.");
@@ -774,11 +773,6 @@ export function generateConfigs(
   const optional = Object.entries(config.gatekeepers ?? {});
 
   setCommon(router, config, config.workers.router.name, config.workers.router.route);
-  // The Amp account's hostname: the same router, behind the Access application `ampLogin.audience`
-  // names. The Workshop's own Origin check keeps each hostname's sessions on that hostname.
-  if (config.ampLogin) {
-    router.routes = [...router.routes ?? [], { pattern: config.ampLogin.routerDomain, custom_domain: true }];
-  }
   router.services = [
     { binding: "WORKSHOP_BACKEND", service: config.workers.workshop.name },
     // No entrypoint and no props: the router forwards whole HTTP requests, unlike the backend's
@@ -796,8 +790,7 @@ export function generateConfigs(
   workshop.vars = {
     ADMINS: config.access.admins,
     CF_ACCESS_ISS: config.access.issuer.replace(/\/$/, ""),
-    // A comma-separated list is accepted as either application's (workshop-backend/src/access.ts).
-    CF_ACCESS_AUD: config.ampLogin ? `${config.access.audience},${config.ampLogin.audience}` : config.access.audience,
+    CF_ACCESS_AUD: config.access.audience,
     // Upstream builds OAuth redirect URIs and other absolute links from this. The backend has no
     // public route of its own, so the router's origin is the only correct value.
     PUBLIC_BASE_URL: origin,
@@ -941,7 +934,7 @@ export function generateConfigs(
     setCommon(ampLogin, config, config.ampLogin.name, { customDomain: config.ampLogin.loginDomain });
     ampLogin.vars = {
       AMP_LOGIN_ORIGIN: `https://${config.ampLogin.loginDomain}`,
-      AMP_LOGIN_ROUTER_ORIGIN: `https://${config.ampLogin.routerDomain}`,
+      AMP_LOGIN_ROUTER_ORIGIN: origin,
       AMP_LOGIN_ACCESS_TEAM: config.access.issuer.replace(/\/$/, ""),
       AMP_LOGIN_CLIENT_ID: "cloudflare-access",
       AMP_LOGIN_EMAIL: config.ampLogin.email,

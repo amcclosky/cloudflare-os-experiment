@@ -74,16 +74,12 @@
   },
 
   // Optional: lets Amp orbs of the listed projects sign in as a dedicated, non-admin Amp account,
-  // with no stored secret on the Amp side (packages/amp-login). The router also answers on
-  // routerDomain, behind its own Access application whose only login method is the bridge on
-  // loginDomain; audience is that application's AUD, created before the first deploy. Setup and
-  // revocation: packages/amp-login/README.md.
+  // with no stored secret on the Amp side (packages/amp-login). The bridge on loginDomain is a login
+  // method of the Access application above, beside Cloudflare, with an Allow policy of its own for
+  // the Amp email. Setup and revocation: packages/amp-login/README.md.
   "ampLogin": {
     "name": "cfos-exp-amp-login",
     "loginDomain": "amp-login.almostprod.dev",
-    "routerDomain": "os-amp.almostprod.dev",
-    // Access application "Cloudflare OS cfos-exp (Amp)", whose only login method is "Amp orbs".
-    "audience": "11a6cff2ed2ed4ee7635cf9a95a193dc6f3f7c90773c55b660c75a114aa5274a",
     "email": "amp@almostprod.dev",
     "allow": [{
       "workspaceId": "c8e9aa52-24de-44d9-a4ac-39467b84b264",

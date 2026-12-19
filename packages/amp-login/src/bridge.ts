@@ -6,8 +6,8 @@
 //      audience, lifetime, single use and project are checked; the answer is a one-time login URL.
 //   2. GET /start: the URL. Its ticket is spent, a short-lived cookie on this origin remembers the
 //      login, and the browser is sent to the Access-protected router hostname.
-//   3. GET /authorize: Access sends the browser here (instant auth, this is its only login method).
-//      The cookie is spent and Access gets a one-time code.
+//   3. GET /authorize: the browser picks this login method on Access's login page, which sends it
+//      here. The cookie is spent and Access gets a one-time code.
 //   4. POST /token: Access's servers trade the code, with the client secret, for an ID token naming
 //      the Amp account's email. Access then issues its own session for that email, which is what
 //      the Workshop verifies: nothing behind Access trusts this Worker directly.
@@ -39,7 +39,7 @@ export interface AllowRule {
 export interface BridgeConfig {
   /** This Worker's public origin: the audience orb tokens must name, and the issuer of its ID tokens. */
   origin: string;
-  /** The router hostname behind the Access application that has this bridge as its login method. */
+  /** The router's public origin, behind the Access application that has this bridge as a login method. */
   routerOrigin: string;
   /** The Access team origin, `https://<team>.cloudflareaccess.com`. */
   accessTeam: string;
