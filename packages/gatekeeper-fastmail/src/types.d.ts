@@ -137,7 +137,19 @@ export type FastmailPdfText = {
    * The PDF's text as UTF-8 Markdown, pages separated by "### Page N" headings. Read it with
    * `await new Response(text).text()`, or with a reader to stop early; cancel it if unread.
    * Empty when `hasText` and `transcribed` are both false. A failure partway through errors the
-   * stream, and the text it gave is then not the whole PDF.
+   * stream, and the text it gave is then not the whole PDF: read the PDF again, a minute later
+   * when it had given nothing.
+   *
+   * A page without text of its own (every page of a scan, and such pages of a PDF that has text)
+   * is read by a vision model, only once you read the text and then a few pages ahead of you.
+   * Each such page costs model calls, also when read ahead and never used, so cancel the text to
+   * stop paying for pages you do not need. Read it without long pauses: a text with a page being
+   * read is ended with an error after a minute with nothing moving. It also errors when the
+   * message is deleted, or leaves a bound folder, while its pages are still being read.
+   *
+   * Lines in square brackets are notes on their page, not the document's text. In a PDF that has
+   * text, a page the model read comes under "[This page has no text of its own: what follows was
+   * read from its image by a vision model, which can misread.]".
    */
   text: ReadableStream<Uint8Array>;
   /** False for a scanned or image-only PDF, which has no text of its own. */
@@ -292,7 +304,13 @@ export interface FastmailAttachment {
    * Read this attachment's text when it is a PDF, converted to Markdown and streamed. Fails for
    * a file whose type is not `application/pdf` and whose name does not end in ".pdf", and for an
    * encrypted PDF. Not held to the 10 MiB limit of {@link getContent}. A scanned PDF's pages are
-   * read by a vision model as `text` is read.
+   * read by a vision model as `text` is read (see {@link FastmailPdfText.text}).
+   *
+   * A scan of up to 32 MiB has its pages drawn to be read. A larger one is read from its page
+   * images as the file stores them, and fails, before anything is read, when they are stored in
+   * a form that cannot be read that way (fax, JBIG2, JPEG 2000 and others) or there are more than
+   * 2,000. A PDF that has text is returned as that text, with its pages that have none drawn and
+   * read too when it is up to 32 MiB.
    */
   readPdf(): Promise<FastmailPdfText>;
 }

@@ -26,8 +26,7 @@ A whole-mailbox connection gets `FastmailMailboxSession`; a folder connection ge
 folders inside it. Both follow Gmail's defaults: searches leave out Junk and Trash unless asked for
 by folder, and a date alone means midnight UTC. A folder is resolved from its path the first time
 a binding is used and kept by ID, so renaming or moving it in Fastmail keeps the binding on it.
-Every read is a live JMAP request; nothing is cached. `readPdf()` throws until the PDF reader
-Google's gatekeeper keeps to itself today is shared.
+Every read is a live JMAP request; nothing is cached.
 
 Every JMAP URL the session names (`apiUrl`, `downloadUrl`) must be HTTPS on a Fastmail host, since
 the token goes with each request. A token Fastmail refuses during a read is treated as dead: the
@@ -76,6 +75,29 @@ account as one shared with the observer does not count, since JMAP shares folder
 observer whose account can't be read (an outage, a dead token) makes the check throw, never deny.
 `getHistoricalSubresources()` returns `[]` and `addObserver()`/`removeObserver()` are no-ops, as
 upstream's contract for new gatekeepers asks.
+
+## Reading PDFs
+
+`readPdf()` reads an attachment's text with upstream's PDF reader, the one Google's gatekeeper
+reads Gmail attachments with (`gatekeeper-google/src/drive-pdf.ts`), imported from that package in
+`src/pdf.ts`. Workers AI converts a PDF that has text. A scan's pages, and pages without text in
+a PDF that has some, are drawn by upstream's PDF renderer and read by a vision model, billed per
+page as the text is read. So the Worker binds `AI` and `PDF_RENDERER`. Selecting Fastmail in
+`deployment.jsonc` therefore deploys the renderer too, and the deploy sets `CF_AI_GATEWAY` as it
+does for Google's. `PDF_OCR=false` in `gatekeepers.fastmail.vars` turns the model off, and
+`PDF_OCR_CALLS` limits its calls in flight, as for Google's.
+
+The attachment is downloaded once to convert it, and again each time the text needs the file to
+draw or read its pages. Each later download reads the message again first, so a message deleted
+or moved out of a bound folder stops the text, and each is authorized as a read of the account.
+The text holds its own approval queue, so it can be read after the session that returned it is
+disposed.
+
+Upstream does not export this reader as an API. A pin move that changes it can break this package,
+which its type check and tests catch: they run the real renderer and a fake model, as upstream's
+Gmail tests do. Its log lines and call counts are labelled as Gmail's
+(`gatekeeper.google.gmail.pdf`), since upstream names only its own two sources; the errors an
+agent sees name Fastmail.
 
 ## Check
 

@@ -17,6 +17,8 @@ import {
 } from "../src/fastmail.js";
 
 export { default } from "../src/index.js";
+// The PDF renderer, which the pool's Worker exports beside the gatekeeper, as the deploy binds it.
+export { PdfRenderer } from "@gadgets/pdf-renderer";
 // Named, not `export *`: the pool discovers `ctx.exports` by statically analyzing this entry file
 // alone, so every entrypoint and Durable Object class has to be listed by name here.
 export {
@@ -38,6 +40,31 @@ export class TestVerifier extends FastmailVerifier {}
 
 /** The account entrypoint, reachable for tests for the same reason as `TestVerifier`. */
 export class TestUser extends FastmailUser {}
+
+/**
+ * Stands for the Workers AI binding, as upstream's Google tests fake it: it reads "Harbour Ledger"
+ * on every image, and converts a PDF to no text unless the PDF says what it converts to, in an
+ * object `<< /FakeAiMarkdown <...> >>` holding the Markdown's characters in hexadecimal.
+ */
+export class FakeAi extends WorkerEntrypoint<Cloudflare.Env> {
+  async fetch(request: Request): Promise<Response> {
+    if (request.url.includes("/markdown/")) {
+      const { files } = await request.json<{ files: { data: string }[] }>();
+      const said = /\/FakeAiMarkdown <([0-9a-f]*)>/.exec(atob(files[0]!.data))?.[1];
+      return Response.json({
+        result: [{
+          id: "conversion-1", name: "file.pdf", mimeType: "application/pdf", format: "markdown", tokens: 9,
+          data: said?.replace(/../g, code => String.fromCharCode(parseInt(code, 16)))
+            ?? "# file.pdf\n## Contents\n### Page 1\n\n\n",
+        }],
+        success: true,
+      });
+    }
+    await request.arrayBuffer();
+    return new Response('data: {"response":"Harbour Ledger"}\n\ndata: [DONE]\n\n',
+      { headers: { "Content-Type": "text/event-stream" } });
+  }
+}
 
 /** How many first connects each account completed, and how often it reported its token dead. */
 const completions = new Map<string, number>();
@@ -90,9 +117,11 @@ async function outcome<T>(fn: () => Promise<T>): Promise<Outcome<T>> {
  */
 export type Step = [string | number, ...unknown[]];
 
-/** A result as plain data: capabilities dropped, bytes as text. */
-function plain(value: unknown): unknown {
+/** A result as plain data: capabilities dropped, bytes as text, a PDF's `text` stream read whole. */
+async function plain(value: unknown): Promise<unknown> {
   if (value instanceof ArrayBuffer) return { bytes: new TextDecoder().decode(value) };
+  const text = (value as { text?: unknown } | null)?.text;
+  if (text instanceof ReadableStream) return plain({ ...value as object, text: await new Response(text).text() });
   return JSON.parse(JSON.stringify(value ?? null)) as unknown;
 }
 
@@ -141,18 +170,19 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
   async run(facetName: string, props: MailboxProps, steps: Step[]): Promise<Outcome<unknown>> {
     return await outcome(async () => {
       const session = await this.#gatekeeper(facetName, props).startSession(this.#queue(facetName));
+      let current: unknown = session;
       try {
-        let current: unknown = session;
         for (const [name, ...args] of steps) {
           const target = current as Record<string | number, unknown>;
           current = typeof name === "number" ? target[name]
             : name.startsWith(".") ? await target[name.slice(1)]
               : await (target[name] as (...rest: unknown[]) => Promise<unknown>)(...args);
         }
-        return plain(current);
       } finally {
         session[Symbol.dispose]?.();
       }
+      // Read once the session is gone, as an agent may read a PDF's text it was handed.
+      return await plain(current);
     });
   }
 
@@ -186,7 +216,7 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
     return await outcome(async () => {
       const frame = await this.#exports.TestUser({ props: { userObjectId } }).startResourceConfigurator(resourceTypeId);
       const ui = frame.ui as unknown as Record<string, (...rest: unknown[]) => Promise<unknown>>;
-      const result = method === undefined ? undefined : plain(await ui[method](...args));
+      const result = method === undefined ? undefined : await plain(await ui[method](...args));
       return { htmlLength: frame.iframeHtml.length, ...(method === undefined ? {} : { result }) };
     });
   }

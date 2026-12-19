@@ -12,8 +12,13 @@ import type { ApprovalQueue, ObservationDescription } from "@gadgets/workshop-sh
 import type { JmapConnection } from "./connection.js";
 import { findFolder, folderNames, readFolders } from "./folders.js";
 import {
-  SUBMISSION_CAPABILITY, jmapDownload, jmapRequest, type JmapCall, type JmapEndpoint, type JmapMailbox,
+  SUBMISSION_CAPABILITY, jmapDownload, jmapOpenDownload, jmapRequest, type JmapCall, type JmapEndpoint,
+  type JmapMailbox,
 } from "./jmap.js";
+import {
+  FASTMAIL_PDF, TranscriptionRefusal, forwardRangeReader, isPdf, pdfUpload, readOrStall, releasedAtEnd,
+  type PdfConverter, type PdfOpener, type PdfRangeReader, type PdfRead,
+} from "./pdf.js";
 import { accountSubresourceId } from "./resources.js";
 import type {
   Cursor, EmailAddress, EmailContent, FastmailAttachment, FastmailAttachmentEntry,
@@ -81,6 +86,8 @@ export type SessionOptions = {
   queue: RpcStub<ApprovalQueue>;
   /** The folder a folder connection is bound to, by ID; null for a whole-mailbox connection. */
   folderId(context: MailboxContext): Promise<string | null>;
+  /** What reads a PDF attachment's text; absent on a Worker without the Workers AI binding. */
+  convertPdf?: PdfConverter;
 };
 
 /** A read the shared type allows without `subresources`; every read here must name them. */
@@ -93,6 +100,7 @@ type Observation = ObservationDescription & { subresources: string[] };
 export class MailboxContext {
   readonly queue: RpcStub<ApprovalQueue>;
   readonly connection: JmapConnection;
+  readonly convertPdf?: PdfConverter;
   readonly #folderId: () => Promise<string | null>;
   #folder?: Promise<string | null>;
   #roles?: Promise<Map<string, string>>;
@@ -100,6 +108,7 @@ export class MailboxContext {
   constructor(options: SessionOptions) {
     this.queue = options.queue;
     this.connection = options.connection;
+    this.convertPdf = options.convertPdf;
     this.#folderId = () => options.folderId(this);
   }
 
@@ -692,6 +701,95 @@ class AttachmentImpl extends RpcTarget implements FastmailAttachment {
   }
 
   async readPdf(): Promise<FastmailPdfText> {
-    throw new Error("Reading PDFs isn't available for Fastmail yet. Use getContent() for the file's bytes.");
+    const part = await this.#part();
+    const info = attachmentInfo(part);
+    if (!isPdf(info.type, info.name)) throw new Error("This attachment is not a PDF.");
+    const context = this.#email.context;
+    const convert = context.convertPdf;
+    if (!convert) throw new Error("PDF reading is not available on this deployment.");
+    const blob = { blobId: part.blobId, type: info.type, name: info.name ?? "attachment.pdf" };
+    // A text that reads the attachment again has those reads authorized as it is read, which may
+    // be after this session is disposed, so it holds a queue of its own, and the pass its page
+    // images are read from, until it ends. Any other text needs neither.
+    const queue = context.queue.dup();
+    const pages = forwardRangeReader(purpose => this.#openAgain(purpose, blob, queue), FASTMAIL_PDF);
+    const release = () => {
+      pages.release();
+      queue[Symbol.dispose]();
+    };
+    try {
+      const { text, hasText, transcribed, rereads } = await this.#convert(convert, blob, pages.readRange, queue);
+      if (rereads) return { text: releasedAtEnd(text, release), hasText, transcribed };
+      release();
+      return { text, hasText, transcribed };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  /**
+   * The attachment's text as the conversion gives it, once the read has been authorized. Whatever
+   * this throws, it has let go of what it opened: the download and the conversion.
+   */
+  async #convert(
+    convert: PdfConverter, blob: { blobId: string; type: string; name: string },
+    readRange: PdfRangeReader, queue: RpcStub<ApprovalQueue>,
+  ): Promise<PdfRead> {
+    const context = this.#email.context;
+    const download = (await context.run(endpoint => jmapOpenDownload(endpoint, blob))).getReader();
+    // The text must be converted from the whole file, so a conversion that answers before the
+    // download has ended is refused. Only a read that is outstanding is timed: the conversion takes
+    // the bytes at the pace of its own upload.
+    const upload = pdfUpload(download, () => readOrStall(download));
+    let converted: PdfRead | undefined;
+    try {
+      // A refusal to transcribe says what the file is like (scanned, how its pages are stored), so
+      // it is authorized as the text is: it rides back as a value and is thrown only after.
+      const outcome = await convert(upload.pdf, readRange).catch((error: unknown) => {
+        if (error instanceof TranscriptionRefusal) return { refusal: error };
+        throw error;
+      });
+      if (!("refusal" in outcome)) converted = outcome;
+      if (!upload.whole()) throw new Error(FASTMAIL_PDF.conversionFailed);
+      await context.observe({
+        title: "Read a Fastmail attachment",
+        description: "Read the text of a PDF attachment.",
+      }, queue);
+      if ("refusal" in outcome) throw outcome.refusal;
+      return outcome;
+    } catch (error) {
+      await converted?.text.cancel().catch(() => undefined);
+      await download.cancel().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Opens the attachment again for a text being read, which may be long after `readPdf()`
+   * returned. Each open is a read of its own: the message is read again, so one deleted or moved
+   * out of a bound folder stops the text, and the open is authorized before any of it is read.
+   */
+  async #openAgain(
+    { page, again }: Parameters<PdfOpener>[0], blob: { blobId: string; type: string; name: string },
+    queue: RpcStub<ApprovalQueue>,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const part = await this.#part();
+    // A blob ID names its bytes, so the same ID is the same file.
+    if (part.blobId !== blob.blobId) throw new Error(FASTMAIL_PDF.changed);
+    const context = this.#email.context;
+    const opened = await context.run(endpoint => jmapOpenDownload(endpoint, blob));
+    try {
+      await context.observe({
+        title: "Read a Fastmail attachment",
+        description: page === undefined
+          ? "Read a PDF attachment whole, to draw its pages and transcribe them."
+          : `Read a PDF attachment's stored page images${again ? " again" : ""}, from page image ${page} on, to transcribe them.`,
+      }, queue);
+    } catch (error) {
+      await opened.cancel().catch(() => undefined);
+      throw error;
+    }
+    return opened;
   }
 }

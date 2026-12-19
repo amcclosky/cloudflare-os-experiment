@@ -18,7 +18,7 @@ export type FakeMailbox = { id: string; name: string; parentId: string | null; r
 
 export type FakeAttachment = {
   partId: string; blobId: string; name: string | null; type: string; size: number;
-  disposition: "attachment" | "inline"; content?: string;
+  disposition: "attachment" | "inline"; content?: string | Uint8Array;
 };
 
 export type FakeEmail = {
@@ -89,6 +89,8 @@ export class FakeFastmail {
   outage?: number;
   /** Every API method called, in order, and every download. */
   readonly calls: string[] = [];
+  /** Runs as each download is asked for, before it is answered. */
+  onDownload?: () => void;
   /** The filter each Email/query received. */
   readonly filters: unknown[] = [];
 
@@ -147,6 +149,7 @@ export class FakeFastmail {
     if (request.url.startsWith(DOWNLOAD)) {
       if (owner === undefined) return new Response("Unauthorized", { status: 401 });
       this.calls.push("download");
+      this.onDownload?.();
       const [accountId, blobId] = new URL(request.url).pathname.split("/").slice(3);
       const part = this.store(owner).emails.flatMap(email => email.attachments ?? [])
         .find(attachment => attachment.blobId === blobId);

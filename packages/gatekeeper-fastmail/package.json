@@ -11,13 +11,16 @@
   "dependencies": {
     "@gadgets/configurator-ui": "link:../../cloudflare-os/packages/configurator-ui",
     "@gadgets/gatekeeper-kit": "link:../../cloudflare-os/packages/gatekeeper-kit",
+    "@gadgets/google-gatekeeper": "link:../../cloudflare-os/packages/gatekeeper-google",
     "@gadgets/workshop-shared": "link:../../cloudflare-os/packages/workshop-shared",
     "capnweb": "catalog:",
     "capnweb-validate": "catalog:"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "catalog:",
+    "@gadgets/pdf-renderer": "link:../../cloudflare-os/packages/pdf-renderer",
     "@gadgets/scripts": "link:../../cloudflare-os/scripts",
+    "miniflare": "catalog:",
     "@types/node": "26.1.0",
     "typescript": "catalog:",
     "vite": "catalog:",

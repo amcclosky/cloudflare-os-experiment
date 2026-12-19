@@ -3,6 +3,7 @@
 // and who may observe it.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { faxMarks, imagePdf } from "@gadgets/google-gatekeeper/__tests__/pdf-fixture";
 import { accountSubresourceId } from "../src/resources.js";
 import {
   ALICE, BOB, FakeFastmail, MAIL, SUBMISSION, type FakeAccount, type FakeEmail,
@@ -230,6 +231,78 @@ describe("a folder connection", () => {
       receivedAt: "2026-12-16T09:00:00Z",
     });
     expect(await ids(binding(id, ["inbox", "Later"]).run(["listEmails"], ["next"]))).toEqual(["e7"]);
+  });
+});
+
+/** A PDF object that tells the fake model what the PDF it is in converts to. */
+function converts(markdown: string): string {
+  const hex = [...markdown].map(char => char.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+  return `<< /FakeAiMarkdown <${hex}> >>`;
+}
+
+/** A one-page PDF that has text. */
+const TEXT_PDF = imagePdf([faxMarks()], {
+  objects: [converts("# file.pdf\n## Contents\n### Page 1\nCover sheet of the ledger\n")],
+}).bytes;
+/** A one-page scan, stored as fax, which has no text and is drawn by the renderer to be read. */
+const FAX_SCAN = imagePdf([faxMarks()]).bytes;
+
+/** The steps to `readPdf()` on e5's first attachment. */
+const READ_PDF: Step[] = [["getEmail", "e5"], ["attachments"], [0], [".attachment"], ["readPdf"]];
+
+/** Alice's mail, with e5's PDF attachment holding `bytes`. */
+async function aliceWithPdf(bytes: Uint8Array) {
+  const setup = await alice();
+  const pdf = setup.fake.store(ALICE).emails.find(email => email.id === "e5")!.attachments![0]!;
+  Object.assign(pdf, { content: bytes, size: bytes.byteLength });
+  return setup;
+}
+
+describe("reading a PDF attachment", () => {
+  it("returns a PDF's own text, and reports it as a read of the account", async () => {
+    const { id } = await aliceWithPdf(TEXT_PDF);
+    const mailbox = binding(id);
+    const read = ok(await mailbox.run(...READ_PDF)) as { text: string; hasText: boolean; transcribed: boolean };
+    expect(read).toMatchObject({ hasText: true, transcribed: false });
+    expect(read.text).toContain("### Page 1\nCover sheet of the ledger");
+    const last = (await mailbox.observations()).at(-1)!;
+    expect(last).toMatchObject({ description: "Read the text of a PDF attachment.", subresources: [ALICE_ACCOUNT] });
+  });
+
+  it("transcribes a scan's drawn pages once the session is gone, authorizing the second read", async () => {
+    const { id, fake } = await aliceWithPdf(FAX_SCAN);
+    const mailbox = binding(id);
+    const read = ok(await mailbox.run(...READ_PDF)) as { text: string; hasText: boolean; transcribed: boolean };
+    expect(read).toMatchObject({ hasText: false, transcribed: true });
+    expect(read.text).toContain("Harbour Ledger");
+    // Once to convert, once to draw its pages.
+    expect(fake.count("download")).toBe(2);
+    expect((await mailbox.observations()).map(observation => observation.description)).toEqual(expect.arrayContaining([
+      "Read the text of a PDF attachment.",
+      "Read a PDF attachment whole, to draw its pages and transcribe them.",
+    ]));
+  });
+
+  it("stops reading a scan once its message leaves the bound folder", async () => {
+    const { id, fake } = await aliceWithPdf(FAX_SCAN);
+    const folder = binding(id, ["Projects", "Receipts"]);
+    const e5 = fake.store(ALICE).emails.find(email => email.id === "e5")!;
+    // Moved to the Inbox as the first download is answered: after readPdf() saw it in the folder,
+    // and before the text opens the file again to draw its pages.
+    fake.onDownload = () => { e5.mailboxIds = ["mb-inbox"]; };
+    // The text errors; a stream's error loses its message crossing RPC, so the proof it stopped
+    // here is that the file was never opened again, nor that read authorized.
+    failure(await folder.run(...READ_PDF));
+    expect(fake.count("download")).toBe(1);
+    expect((await folder.observations()).map(observation => observation.description))
+      .not.toContain("Read a PDF attachment whole, to draw its pages and transcribe them.");
+  });
+
+  it("refuses a file that is not a PDF", async () => {
+    const { id } = await alice();
+    const mailbox = binding(id);
+    expect(failure(await mailbox.run(["getEmail", "e5"], ["attachments"], [1], [".attachment"], ["readPdf"])))
+      .toBe("This attachment is not a PDF.");
   });
 });
 

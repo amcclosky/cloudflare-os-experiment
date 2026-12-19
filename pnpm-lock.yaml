@@ -18,6 +18,9 @@ catalogs:
     capnweb-validate:
       specifier: 0.3.2
       version: 0.3.2
+    miniflare:
+      specifier: 5.20261123.0-beta
+      version: 5.20261123.0-beta
     typescript:
       specifier: 7.0.2
       version: 7.0.2
@@ -155,6 +158,9 @@ importers:
       '@gadgets/gatekeeper-kit':
         specifier: link:../../cloudflare-os/packages/gatekeeper-kit
         version: link:../../cloudflare-os/packages/gatekeeper-kit
+      '@gadgets/google-gatekeeper':
+        specifier: link:../../cloudflare-os/packages/gatekeeper-google
+        version: link:../../cloudflare-os/packages/gatekeeper-google
       '@gadgets/workshop-shared':
         specifier: link:../../cloudflare-os/packages/workshop-shared
         version: link:../../cloudflare-os/packages/workshop-shared
@@ -168,12 +174,18 @@ importers:
       '@cloudflare/vitest-plugin':
         specifier: 'catalog:'
         version: 1.9.1(@types/node@26.1.0)(vitest@5.1.2)
+      '@gadgets/pdf-renderer':
+        specifier: link:../../cloudflare-os/packages/pdf-renderer
+        version: link:../../cloudflare-os/packages/pdf-renderer
       '@gadgets/scripts':
         specifier: link:../../cloudflare-os/scripts
         version: link:../../cloudflare-os/scripts
       '@types/node':
         specifier: 26.1.0
         version: 26.1.0
+      miniflare:
+        specifier: 'catalog:'
+        version: 5.20261123.0-beta(@types/node@26.1.0)
       typescript:
         specifier: 'catalog:'
         version: 7.0.2

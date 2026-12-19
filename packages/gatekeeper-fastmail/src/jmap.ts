@@ -200,6 +200,36 @@ export async function jmapRequest(
 export async function jmapDownload(
   endpoint: JmapEndpoint, blob: { blobId: string; type: string; name: string }, maxBytes: number,
 ): Promise<Uint8Array> {
+  return await readBytesCapped(await fetchBlob(endpoint, blob, AbortSignal.timeout(TIMEOUT_MS)), maxBytes);
+}
+
+/**
+ * Opens a blob of the endpoint's account as a stream, read only as it is read. Only the wait for
+ * Fastmail's answer is timed: the body comes at the pace of whoever reads it, which for a PDF
+ * being transcribed can be minutes, so the reader times its own reads.
+ * @param endpoint Where to send it, and the token.
+ * @param blob The blob's id, and the type and name it is served with.
+ * @returns Its bytes, from the start.
+ */
+export async function jmapOpenDownload(
+  endpoint: JmapEndpoint, blob: { blobId: string; type: string; name: string },
+): Promise<ReadableStream<Uint8Array>> {
+  const controller = new AbortController();
+  const clock = setTimeout(() => controller.abort(new Error("Fastmail's download did not answer.")), TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetchBlob(endpoint, blob, controller.signal);
+  } finally {
+    clearTimeout(clock);
+  }
+  if (response.body === null) throw new JmapError("serverFail", "Fastmail's download had no body.");
+  return response.body;
+}
+
+/** Fastmail's answer to a download, once it is known to be the blob. */
+async function fetchBlob(
+  endpoint: JmapEndpoint, blob: { blobId: string; type: string; name: string }, signal: AbortSignal,
+): Promise<Response> {
   const values: Record<string, string> = {
     accountId: endpoint.accountId, blobId: blob.blobId, type: blob.type, name: blob.name,
   };
@@ -208,12 +238,12 @@ export async function jmapDownload(
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${endpoint.token}` },
     redirect: "manual",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal,
   });
   if (response.status === 401) throw new JmapTokenRefusedError();
   if (!response.ok) {
     await response.body?.cancel();
     throw new JmapError(`http-${response.status}`, `Fastmail's download answered ${response.status}.`);
   }
-  return await readBytesCapped(response, maxBytes);
+  return response;
 }

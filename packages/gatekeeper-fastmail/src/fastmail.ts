@@ -19,6 +19,7 @@ import type {
   SupportedResource,
   VendorDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
+import { FASTMAIL_PDF, pdfConverter } from "./pdf.js";
 import type { FastmailScopedSession } from "./types.js";
 import TYPES from "./types.txt";
 import {
@@ -100,6 +101,7 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
           () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId))),
         queue,
         folderId: reader => this.#folderId(reader),
+        convertPdf: pdfConverter(this.env, FASTMAIL_PDF),
       });
       // A folder connection gets no folder listing, as `describe()` types it.
       return this.ctx.props.folderPath === null

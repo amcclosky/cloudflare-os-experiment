@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { kCurrentWorker } from "miniflare";
 import capnwebValidate from "capnweb-validate/vite";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
@@ -48,8 +49,22 @@ export default defineConfig({
           TEST_HOOKS: { className: "TestHooks", useSQLite: true },
         },
         bindings: { BASE_URL: "http://localhost:8787/gatekeeper/fastmail" },
+        // The PDF renderer's PDFium build is imported as a compiled WebAssembly module, and the
+        // pool takes its module rules from here, not from wrangler.jsonc.
+        modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"] }],
+        serviceBindings: {
+          PDF_RENDERER: { name: kCurrentWorker, entrypoint: "PdfRenderer" },
+          // Workers AI can't run in the pool: `FakeAi` answers the fetches PDF reading makes of it.
+          AI: { name: kCurrentWorker, entrypoint: "FakeAi" },
+        },
       },
     }),
   ],
-  test: { include: ["__tests__/*.test.ts"] },
+  test: {
+    include: ["__tests__/*.test.ts"],
+    // Vitest's module cache hands `.txt` modules (the renderer's NOTICES.txt among them) back under
+    // ids `textModules` cannot read, so every run after the first would fail, as upstream's
+    // gatekeeper-google/vitest.worker.config.ts notes.
+    fsModuleCache: false,
+  },
 });
