@@ -35,6 +35,27 @@ export interface RouterRoute {
   customDomain?: string;
 }
 
+/**
+ * The Amp login bridge (`packages/amp-login`): lets an Amp orb of an allowed project sign in to the
+ * deployment as one dedicated account, with no stored secret on the Amp side. The router answers on
+ * `routerDomain` as well, behind its own Access application whose only login method is the bridge,
+ * and the Workshop accepts that application's tokens beside the main one's.
+ */
+export interface AmpLoginConfig {
+  /** The bridge Worker's name. */
+  name: string;
+  /** The bridge's own hostname. Public: it verifies every caller itself. */
+  loginDomain: string;
+  /** The second router hostname, which the Amp account signs in on. */
+  routerDomain: string;
+  /** AUD tag of the Access application on `routerDomain`. */
+  audience: string;
+  /** The Amp account's email: the one identity the bridge asserts. */
+  email: string;
+  /** Who may sign in: orbs of each project, and only threads of `userIds` when set. */
+  allow: { workspaceId: string; projectId: string; userIds?: string[] }[];
+}
+
 /** Cloudflare Access trust boundary and the `/admin` allowlist. */
 export interface AccessConfig {
   /** Access team origin, HTTPS with no path. */
@@ -139,6 +160,8 @@ export interface DeploymentConfig {
    */
   gatekeepers?: Record<string, GatekeeperEntry>;
   access: AccessConfig;
+  /** Absent means no Amp login. */
+  ampLogin?: AmpLoginConfig;
   aiGateway: AiGatewayConfigInput;
   context: ContextConfig;
   /**
@@ -299,6 +322,8 @@ export interface GeneratedConfigs {
   errorReporter?: ProdWranglerConfig;
   /** Present only when a selected optional Gatekeeper binds the PDF renderer. */
   pdfRenderer?: ProdWranglerConfig;
+  /** Present only when `ampLogin` is set. */
+  ampLogin?: ProdWranglerConfig;
   /** One per `gatekeepers` entry, by slug. */
   gatekeepers: Record<string, ProdWranglerConfig>;
 }
@@ -312,6 +337,7 @@ export interface BaseConfigs {
   websearch: ProdWranglerConfig;
   customGatekeeper: ProdWranglerConfig;
   errorReporter: ProdWranglerConfig;
+  ampLogin: ProdWranglerConfig;
   /**
    * Present only when a selected optional Gatekeeper binds the PDF renderer: a pin from before
    * upstream had the package has none to read.

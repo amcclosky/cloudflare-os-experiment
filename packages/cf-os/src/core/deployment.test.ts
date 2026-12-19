@@ -754,12 +754,65 @@ test("deploys the Gatekeepers together, then the Workshop, then the router", () 
   ]);
 });
 
+const withAmpLogin = variant((config) => {
+  config.ampLogin = {
+    name: "acme-cloudflare-os-amp-login",
+    loginDomain: "amp-login.example.com",
+    routerDomain: "os-amp.example.com",
+    audience: "amp-audience",
+    email: "amp@example.com",
+    allow: [{ workspaceId: "ws-1", projectId: "proj-1" }],
+  };
+});
+
+test("puts the Amp account's hostname behind its own Access application, and the bridge on its own", async () => {
+  const generated = generateConfigs(withAmpLogin, await baseConfigs(), catalog);
+  assert.deepEqual(generated.router.routes, [
+    { pattern: "os.example.com", custom_domain: true },
+    { pattern: "os-amp.example.com", custom_domain: true },
+  ]);
+  // The Workshop must accept the Amp application's tokens, and still the main one's.
+  assert.equal(generated.workshop.vars!.CF_ACCESS_AUD, "access-audience,amp-audience");
+  const bridge = generated.ampLogin!;
+  assert.equal(bridge.name, "acme-cloudflare-os-amp-login");
+  assert.deepEqual(bridge.routes, [{ pattern: "amp-login.example.com", custom_domain: true }]);
+  assert.equal(bridge.workers_dev, false);
+  assert.equal(bridge.preview_urls, false);
+  assert.deepEqual(bridge.vars, {
+    AMP_LOGIN_ORIGIN: "https://amp-login.example.com",
+    AMP_LOGIN_ROUTER_ORIGIN: "https://os-amp.example.com",
+    AMP_LOGIN_ACCESS_TEAM: "https://acme.cloudflareaccess.com",
+    AMP_LOGIN_CLIENT_ID: "cloudflare-access",
+    AMP_LOGIN_EMAIL: "amp@example.com",
+    AMP_LOGIN_ALLOW: JSON.stringify([{ workspaceId: "ws-1", projectId: "proj-1" }]),
+  });
+  // Without the block, nothing of it is generated.
+  const plain = generateConfigs(validConfig, await baseConfigs(), catalog);
+  assert.equal(plain.ampLogin, undefined);
+  assert.equal(plain.workshop.vars!.CF_ACCESS_AUD, "access-audience");
+});
+
+test("refuses an Amp login that would share a hostname, an audience or an administrator", () => {
+  const amp = (mutate: (amp: Record<string, any>) => void) => variant((config) => {
+    config.ampLogin = structuredClone(withAmpLogin.ampLogin);
+    mutate(config.ampLogin);
+  });
+  assert.throws(() => validateConfig(amp((a) => { a.routerDomain = "os.example.com"; })), /must all differ/);
+  assert.throws(() => validateConfig(amp((a) => { a.loginDomain = a.routerDomain; })), /must all differ/);
+  assert.throws(() => validateConfig(amp((a) => { a.audience = "access-audience"; })), /its own Access application/);
+  assert.throws(() => validateConfig(amp((a) => { a.email = "admin@example.com"; })), /not an administrator/);
+  assert.throws(() => validateConfig(amp((a) => { a.allow = []; })), /ampLogin\.allow/);
+  assert.throws(() => validateConfig(amp((a) => { a.allow = [{ workspaceId: "ws-1" }]; })), /ampLogin\.allow/);
+  assert.throws(() => validateConfig(amp((a) => { a.name = "acme-cloudflare-os"; })), /unique/);
+  validateConfig(withAmpLogin);
+});
+
 test("deploys every Worker after each one it binds", async () => {
   // Derived from the generated service bindings, so a binding added upstream fails here rather than
   // at a deploy the Workers API rejects for naming a script that does not exist yet.
   const cases: [DeploymentConfig, GatekeeperCatalog][] = [
     [validConfig, catalog], [variant((c) => { c.errorReporting.enabled = false; }), catalog], [withOptional, catalog],
-    [withGoogle, googleCatalog],
+    [withGoogle, googleCatalog], [withAmpLogin, catalog],
   ];
   for (const [config, catalog] of cases) {
     const generated = new Map(generatedOutputs(generateConfigs(config, await baseConfigs(), catalog)));
@@ -786,11 +839,12 @@ test("deploys every Worker before the router that binds them", () => {
   assert.deepEqual(deployOrder(variant((config) => { config.errorReporting.enabled = false; }), catalog),
     ["context", "scheduler", "websearch", "customGatekeeper", "workshop", "router"]);
   // Every package the deploy reads a base config from is deployed, the PDF renderer only beside a
-  // Gatekeeper that binds it, and nothing else.
+  // Gatekeeper that binds it, the Amp login bridge only when configured, and nothing else.
   assert.deepEqual(new Set(deployOrder(validConfig, catalog)),
-    new Set(Object.keys(PACKAGE_DIRS).filter((key) => key !== "pdfRenderer")));
+    new Set(Object.keys(PACKAGE_DIRS).filter((key) => key !== "pdfRenderer" && key !== "ampLogin")));
   assert.deepEqual(new Set(deployOrder(withGoogle, googleCatalog)),
-    new Set([...Object.keys(PACKAGE_DIRS), "gatekeepers.google"]));
+    new Set([...Object.keys(PACKAGE_DIRS).filter((key) => key !== "ampLogin"), "gatekeepers.google"]));
+  assert.ok(deployOrder(withAmpLogin, catalog).includes("ampLogin"));
 });
 
 test("carries upstream's limits to the PDF renderer and Google, and the renderer's compiled-WebAssembly rule",

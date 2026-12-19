@@ -31,6 +31,7 @@ export const PACKAGE_DIRS = {
   customGatekeeper: "packages/custom-gatekeeper",
   errorReporter: "packages/error-reporter",
   pdfRenderer: "cloudflare-os/packages/pdf-renderer",
+  ampLogin: "packages/amp-login",
 } as const;
 
 /** A key of {@link PACKAGE_DIRS}: one of the starter's own Workers. */
@@ -69,7 +70,9 @@ export function workerDir(id: WorkerId, catalog: GatekeeperCatalog): string {
 export function workerName(config: DeploymentConfig, id: WorkerId): string {
   const slug = slugOf(id);
   if (slug !== undefined) return config.gatekeepers![slug].name;
-  return id === "pdfRenderer" ? pdfRendererName(config) : config.workers[id as PackageKey]!.name;
+  if (id === "pdfRenderer") return pdfRendererName(config);
+  if (id === "ampLogin") return config.ampLogin!.name;
+  return config.workers[id as Exclude<PackageKey, "ampLogin">]!.name;
 }
 
 /**
@@ -398,6 +401,7 @@ export function validateConfig(config: DeploymentConfig): DeploymentConfig {
   if (!config.access.audience.trim() || config.access.audience !== config.access.audience.trim()) {
     throw new Error("Cloudflare Access audience must not be blank or padded with whitespace.");
   }
+  validateAmpLogin(config, hostnamePattern);
   if (!Array.isArray(config.access.admins) ||
       !config.access.admins.every((email) =>
         typeof email === "string" && /^[^@\s]+@[^@\s]+$/.test(email))) {
@@ -463,7 +467,43 @@ function deployedWorkerNames(config: DeploymentConfig): string[] {
       .filter(([key]) => key !== "pdfRenderer")
       .map(([, worker]) => worker!.name),
     ...Object.values(config.gatekeepers ?? {}).map((entry) => entry.name),
+    ...(config.ampLogin ? [config.ampLogin.name] : []),
   ];
+}
+
+/**
+ * Checks the `ampLogin` block, when there is one. Its hostnames must differ from each other and from
+ * the router's own: the bridge's is public, and the Amp account's must sit behind an Access
+ * application of its own, so the Workshop can tell the two applications' tokens apart by audience.
+ */
+function validateAmpLogin(config: DeploymentConfig, hostnamePattern: RegExp): void {
+  const amp = config.ampLogin;
+  if (amp === undefined) return;
+  if (!amp || typeof amp !== "object" || Array.isArray(amp)) throw new Error("ampLogin must be an object.");
+  for (const key of ["name", "loginDomain", "routerDomain", "audience", "email"] as const) {
+    if (typeof amp[key] !== "string" || !amp[key]) throw new Error(`Missing required deployment value: ampLogin.${key}`);
+  }
+  for (const key of ["loginDomain", "routerDomain"] as const) {
+    if (!hostnamePattern.test(amp[key])) throw new Error(`ampLogin.${key} must be a lowercase hostname.`);
+  }
+  const hosts = [amp.loginDomain, amp.routerDomain, config.workers.router.route.customDomain];
+  if (new Set(hosts).size !== hosts.length) {
+    throw new Error("ampLogin.loginDomain, ampLogin.routerDomain and the router's customDomain must all differ.");
+  }
+  if (amp.audience !== amp.audience.trim() || amp.audience.includes(",") || amp.audience === config.access.audience) {
+    throw new Error("ampLogin.audience must be the AUD tag of its own Access application, not access.audience.");
+  }
+  if (!/^[^@\s]+@[^@\s]+$/.test(amp.email) || config.access.admins.includes(amp.email)) {
+    throw new Error("ampLogin.email must be an email address, and not an administrator's.");
+  }
+  if (!Array.isArray(amp.allow) || !amp.allow.length || !amp.allow.every((rule) =>
+      rule && typeof rule.workspaceId === "string" && rule.workspaceId &&
+      typeof rule.projectId === "string" && rule.projectId &&
+      (rule.userIds === undefined ||
+        Array.isArray(rule.userIds) && rule.userIds.length > 0 &&
+        rule.userIds.every((id) => typeof id === "string" && id)))) {
+    throw new Error("ampLogin.allow must list at least one { workspaceId, projectId, userIds? }, userIds non-empty when set.");
+  }
 }
 
 function sharedNameError(name: string): Error {
@@ -734,6 +774,11 @@ export function generateConfigs(
   const optional = Object.entries(config.gatekeepers ?? {});
 
   setCommon(router, config, config.workers.router.name, config.workers.router.route);
+  // The Amp account's hostname: the same router, behind the Access application `ampLogin.audience`
+  // names. The Workshop's own Origin check keeps each hostname's sessions on that hostname.
+  if (config.ampLogin) {
+    router.routes = [...router.routes ?? [], { pattern: config.ampLogin.routerDomain, custom_domain: true }];
+  }
   router.services = [
     { binding: "WORKSHOP_BACKEND", service: config.workers.workshop.name },
     // No entrypoint and no props: the router forwards whole HTTP requests, unlike the backend's
@@ -751,7 +796,8 @@ export function generateConfigs(
   workshop.vars = {
     ADMINS: config.access.admins,
     CF_ACCESS_ISS: config.access.issuer.replace(/\/$/, ""),
-    CF_ACCESS_AUD: config.access.audience,
+    // A comma-separated list is accepted as either application's (workshop-backend/src/access.ts).
+    CF_ACCESS_AUD: config.ampLogin ? `${config.access.audience},${config.ampLogin.audience}` : config.access.audience,
     // Upstream builds OAuth redirect URIs and other absolute links from this. The backend has no
     // public route of its own, so the router's origin is the only correct value.
     PUBLIC_BASE_URL: origin,
@@ -886,6 +932,23 @@ export function generateConfigs(
     setCommon(errorReporter, config, config.workers.errorReporter!.name);
   }
 
+  // Its own public hostname: Access's servers and the Amp orbs' browsers both reach it there, and it
+  // authenticates each of them itself. The secret it checks Access's client by is set by hand
+  // (packages/amp-login/README.md); its base config declares it required.
+  let ampLogin: ProdWranglerConfig | undefined;
+  if (config.ampLogin) {
+    ampLogin = structuredClone(bases.ampLogin);
+    setCommon(ampLogin, config, config.ampLogin.name, { customDomain: config.ampLogin.loginDomain });
+    ampLogin.vars = {
+      AMP_LOGIN_ORIGIN: `https://${config.ampLogin.loginDomain}`,
+      AMP_LOGIN_ROUTER_ORIGIN: `https://${config.ampLogin.routerDomain}`,
+      AMP_LOGIN_ACCESS_TEAM: config.access.issuer.replace(/\/$/, ""),
+      AMP_LOGIN_CLIENT_ID: "cloudflare-access",
+      AMP_LOGIN_EMAIL: config.ampLogin.email,
+      AMP_LOGIN_ALLOW: JSON.stringify(config.ampLogin.allow),
+    };
+  }
+
   // Nothing but the common block: it takes no vars and holds nothing. Upstream's CPU limit, which
   // a long scan's pages need, and the rule that loads PDFium as compiled WebAssembly carry over.
   if (pdfRenderer) setCommon(pdfRenderer, config, pdfRendererName(config));
@@ -919,6 +982,7 @@ export function generateConfigs(
     ...(customGatekeeper && { customGatekeeper }),
     ...(errorReporter && { errorReporter }),
     ...(pdfRenderer && { pdfRenderer }),
+    ...(ampLogin && { ampLogin }),
     gatekeepers,
   };
 }
@@ -976,6 +1040,7 @@ export function buildCommands(config: DeploymentConfig, catalog: GatekeeperCatal
     [{ args: submoduleBuild("@gadgets/gatekeeper-websearch") }],
     ...(customGatekeeperEnabled(config) ? [[{ args: ownBuild("custom-gatekeeper") }]] : []),
     ...(config.errorReporting.enabled ? [[{ args: ownBuild("error-reporter") }]] : []),
+    ...(config.ampLogin ? [[{ args: ownBuild("amp-login") }]] : []),
     // Its `build` task type-checks; wrangler's build command runs capnweb-validate at deploy time.
     ...(deploysPdfRenderer(config, catalog) ? [[{ args: submoduleBuild("@gadgets/pdf-renderer") }]] : []),
     // One step each. Every optional Gatekeeper's `build` task depends on `build:configurator`, the
@@ -1010,6 +1075,7 @@ export function deployWaves(config: DeploymentConfig, catalog: GatekeeperCatalog
       ...(config.errorReporting.enabled ? ["errorReporter" as const] : []),
       "context", "scheduler", "websearch",
       ...(customGatekeeperEnabled(config) ? ["customGatekeeper" as const] : []),
+      ...(config.ampLogin ? ["ampLogin" as const] : []),
       ...gatekeeperSlugs(config).map(gatekeeperWorkerId),
     ],
     ["workshop"],

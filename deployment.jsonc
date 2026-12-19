@@ -73,6 +73,24 @@
     "admins": ["anthony.mcclosky@gmail.com"]
   },
 
+  // Optional: lets Amp orbs of the listed projects sign in as a dedicated, non-admin Amp account,
+  // with no stored secret on the Amp side (packages/amp-login). The router also answers on
+  // routerDomain, behind its own Access application whose only login method is the bridge on
+  // loginDomain; audience is that application's AUD. Create it before deploying. Setup and
+  // revocation: packages/amp-login/README.md.
+  // "ampLogin": {
+  //   "name": "cfos-exp-amp-login",
+  //   "loginDomain": "amp-login.almostprod.dev",
+  //   "routerDomain": "os-amp.almostprod.dev",
+  //   "audience": "<AUD of the Access application on os-amp.almostprod.dev>",
+  //   "email": "amp@almostprod.dev",
+  //   "allow": [{
+  //     "workspaceId": "c8e9aa52-24de-44d9-a4ac-39467b84b264",
+  //     "projectId": "7d2c580c-1e98-4960-9aec-8f0271a0fdd8",
+  //     "userIds": ["user_01JWGPX2ZREYCJ2EDJ0AMX0T6T"]
+  //   }]
+  // },
+
   // Model catalog served through Cloudflare AI Gateway. Enabled by default: the Workshop reaches
   // the gateway over its WORKERS_AI binding, which is pre-authenticated inside your own account,
   // so no API token is needed.

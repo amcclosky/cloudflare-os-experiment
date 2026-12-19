@@ -135,6 +135,10 @@ Create a [self-hosted Access application](https://developers.cloudflare.com/clou
 
 Access policies decide who can sign in. The `admins` list decides which signed-in identities can change runtime policy. Keep both narrow.
 
+#### Amp login
+
+The optional `ampLogin` block lets Amp orbs of chosen projects sign in as one dedicated account, for checking changes against the live deployment, with no stored secret on the Amp side. It deploys `packages/amp-login`, an OpenID Connect provider on its own public hostname that trusts Amp's orb ID tokens, and serves the router on a second hostname behind a second Access application whose only login method is that provider. The Workshop accepts both applications' tokens. See [packages/amp-login/README.md](../packages/amp-login/README.md) for the flow, the Access setup, and how to revoke it.
+
 ### Storage
 
 Wrangler supports [automatic provisioning](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning) for KV and R2. Leave these values as `null` for a new deployment:
