@@ -18,7 +18,7 @@ export type FakeMailbox = { id: string; name: string; parentId: string | null; r
 
 export type FakeAttachment = {
   partId: string; blobId: string; name: string | null; type: string; size: number;
-  disposition: "attachment" | "inline"; content?: string | Uint8Array;
+  disposition: "attachment" | "inline"; content?: string | Uint8Array; cid?: string | null;
 };
 
 export type FakeEmail = {
@@ -27,6 +27,12 @@ export type FakeEmail = {
   mailboxIds: string[];
   from: string;
   to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  replyTo?: string[];
+  messageId?: string;
+  inReplyTo?: string[];
+  references?: string[];
   subject: string;
   receivedAt: string;
   keywords?: string[];
@@ -36,11 +42,18 @@ export type FakeEmail = {
   attachments?: FakeAttachment[];
 };
 
-export type FakeIdentity = { email: string; name?: string };
+export type FakeIdentity = { email: string; name?: string; replyTo?: { email: string }[]; bcc?: { email: string }[] };
+
+/** A send Fastmail accepted, as `EmailSubmission/set` was asked for it. */
+export type FakeSubmission = {
+  identityId: string; emailId: string;
+  envelope: { mailFrom: { email: string; parameters: Record<string, string> | null }; rcptTo: { email: string }[] };
+};
 
 type Store = { mailboxes: FakeMailbox[]; emails: FakeEmail[]; identities: FakeIdentity[] };
 
 const API_URL = "https://api.fastmail.com/jmap/api/";
+const UPLOAD = "https://api.fastmail.com/jmap/upload/";
 const DOWNLOAD = "https://www.fastmailusercontent.com/jmap/download/";
 
 /** The folders every fake account starts with. */
@@ -95,7 +108,12 @@ export class FakeFastmail {
   readonly filters: unknown[] = [];
   /** Whether the session reports the mail account read only, as a read-only token's might. */
   readOnly = false;
+  /** Every send accepted, in order. */
+  readonly submissions: FakeSubmission[] = [];
+  /** Uploaded blobs by ID, which Fastmail names by their content. */
+  readonly blobs = new Map<string, Uint8Array>();
   #nextMailbox = 1;
+  #nextEmail = 1;
 
   install(): this {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
@@ -139,15 +157,29 @@ export class FakeFastmail {
       return json({
         username: owner.username,
         capabilities: Object.fromEntries(capabilities.map(name => [name, {}])),
-        accounts: { [owner.accountId]: { name: owner.username, isReadOnly: this.readOnly } },
+        accounts: { [owner.accountId]: {
+          name: owner.username, isReadOnly: this.readOnly,
+          accountCapabilities: capabilities.includes(SUBMISSION) ? { [SUBMISSION]: { maxDelayedSend: 44236800 } } : {},
+        } },
         primaryAccounts: capabilities.includes(MAIL) ? { [MAIL]: owner.accountId } : {},
         apiUrl: API_URL,
         downloadUrl: `${DOWNLOAD}{accountId}/{blobId}/{name}?type={type}`,
+        uploadUrl: `${UPLOAD}{accountId}/`,
       });
     }
     if (request.url === API_URL && request.method === "POST") {
       if (owner === undefined) return new Response("Unauthorized", { status: 401 });
       return json(this.#api(owner, await request.json()));
+    }
+    if (request.url.startsWith(UPLOAD) && request.method === "POST") {
+      if (owner === undefined) return new Response("Unauthorized", { status: 401 });
+      this.calls.push("upload");
+      if (request.url !== `${UPLOAD}${owner.accountId}/`) return new Response("Not found", { status: 404 });
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
+      const blobId = `G${[...digest].map(byte => byte.toString(16).padStart(2, "0")).join("")}`;
+      this.blobs.set(blobId, bytes);
+      return json({ accountId: owner.accountId, blobId, type: request.headers.get("Content-Type"), size: bytes.byteLength });
     }
     if (request.url.startsWith(DOWNLOAD)) {
       if (owner === undefined) return new Response("Unauthorized", { status: 401 });
@@ -156,8 +188,11 @@ export class FakeFastmail {
       const [accountId, blobId] = new URL(request.url).pathname.split("/").slice(3);
       const part = this.store(owner).emails.flatMap(email => email.attachments ?? [])
         .find(attachment => attachment.blobId === blobId);
-      if (accountId !== owner.accountId || part === undefined) return new Response("Not found", { status: 404 });
-      return new Response(part.content ?? "x".repeat(part.size));
+      const uploaded = this.blobs.get(blobId!);
+      if (accountId !== owner.accountId || part === undefined && uploaded === undefined) {
+        return new Response("Not found", { status: 404 });
+      }
+      return new Response(part?.content ?? uploaded ?? "x".repeat(part!.size));
     }
     throw new Error(`Unexpected request: ${request.method} ${request.url}`);
   }
@@ -181,14 +216,18 @@ export class FakeFastmail {
         methodResponses.push(["error", { type: "accountNotFound" }, callId]);
         continue;
       }
-      const result = this.#method(store, name, args);
+      const result = this.#method(store, name, args, results);
       results.set(callId, result);
       methodResponses.push([name, result, callId]);
+      // As Fastmail does, the update a successful send implies answers under the send's call ID.
+      if (name === "EmailSubmission/set" && args.onSuccessUpdateEmail) {
+        methodResponses.push(["Email/set", { updated: {} }, callId]);
+      }
     }
     return { methodResponses };
   }
 
-  #method(store: Store, name: string, args: Record<string, unknown>): unknown {
+  #method(store: Store, name: string, args: Record<string, unknown>, results: Map<string, unknown>): unknown {
     const ids = args.ids as string[] | null | undefined;
     switch (name) {
       case "Mailbox/get":
@@ -228,34 +267,48 @@ export class FakeFastmail {
           }),
         };
       case "Email/set": {
-        const notUpdated: Record<string, { type: string }> = {};
-        for (const [id, patch] of Object.entries(args.update as Record<string, Record<string, unknown>>)) {
-          const email = store.emails.find(each => each.id === id);
-          if (email === undefined) {
-            notUpdated[id] = { type: "notFound" };
-            continue;
-          }
-          const mailboxes = new Set(email.mailboxIds);
-          const keywords = new Set(email.keywords ?? []);
-          for (const [path, value] of Object.entries(patch)) {
-            if (path === "mailboxIds") {
-              mailboxes.clear();
-              for (const each of Object.keys(value as object)) mailboxes.add(each);
-              continue;
-            }
-            const [property, key] = path.split("/");
-            const target = property === "mailboxIds" ? mailboxes : keywords;
-            if (value === true) target.add(key!);
-            else target.delete(key!);
-          }
-          if ([...mailboxes].some(each => !store.mailboxes.some(mailbox => mailbox.id === each))) {
-            notUpdated[id] = { type: "invalidProperties" };
-            continue;
-          }
-          email.mailboxIds = [...mailboxes];
-          email.keywords = [...keywords];
+        const created: Record<string, { id: string }> = {};
+        const notCreated: Record<string, { type: string }> = {};
+        for (const [key, value] of Object.entries((args.create ?? {}) as Record<string, Record<string, unknown>>)) {
+          created[key] = { id: this.#create(store, value) };
         }
-        return { notUpdated };
+        const notUpdated = this.#update(store, (args.update ?? {}) as Record<string, Record<string, unknown>>);
+        const destroyed: string[] = [];
+        const notDestroyed: Record<string, { type: string }> = {};
+        for (const id of (args.destroy ?? []) as string[]) {
+          if (store.emails.some(email => email.id === id)) {
+            store.emails = store.emails.filter(email => email.id !== id);
+            destroyed.push(id);
+          } else {
+            notDestroyed[id] = { type: "notFound" };
+          }
+        }
+        return { created, notCreated, notUpdated, destroyed, notDestroyed };
+      }
+      case "EmailSubmission/set": {
+        const created: Record<string, { id: string }> = {};
+        const notCreated: Record<string, { type: string }> = {};
+        const updates: Record<string, Record<string, unknown>> = {};
+        for (const [key, value] of Object.entries((args.create ?? {}) as Record<string, FakeSubmission>)) {
+          let emailId = value.emailId;
+          if (emailId.startsWith("#")) {
+            const made = [...results.values()].flatMap(result =>
+              (result as { created?: Record<string, { id: string }> }).created?.[emailId.slice(1)] ?? []);
+            emailId = made[0]?.id ?? emailId;
+          }
+          const index = Number(value.identityId.replace(/^id/, ""));
+          if (!/^id\d+$/.test(value.identityId) || store.identities[index] === undefined
+            || !store.emails.some(email => email.id === emailId)) {
+            notCreated[key] = { type: "invalidProperties" };
+            continue;
+          }
+          this.submissions.push({ ...value, emailId });
+          created[key] = { id: `sub-${this.submissions.length}` };
+          const patch = (args.onSuccessUpdateEmail as Record<string, Record<string, unknown>> | undefined)?.[`#${key}`];
+          if (patch) updates[emailId] = patch;
+        }
+        this.#update(store, updates);
+        return { created, notCreated };
       }
       case "Mailbox/set": {
         const created: Record<string, { id: string }> = {};
@@ -285,6 +338,74 @@ export class FakeFastmail {
     }
   }
 
+  /** Applies `Email/set` updates, returning the ones refused. */
+  #update(store: Store, update: Record<string, Record<string, unknown>>): Record<string, { type: string }> {
+    const notUpdated: Record<string, { type: string }> = {};
+    for (const [id, patch] of Object.entries(update)) {
+      const email = store.emails.find(each => each.id === id);
+      if (email === undefined) {
+        notUpdated[id] = { type: "notFound" };
+        continue;
+      }
+      const mailboxes = new Set(email.mailboxIds);
+      const keywords = new Set(email.keywords ?? []);
+      for (const [path, value] of Object.entries(patch)) {
+        if (path === "mailboxIds") {
+          mailboxes.clear();
+          for (const each of Object.keys(value as object)) mailboxes.add(each);
+          continue;
+        }
+        const [property, key] = path.split("/");
+        const target = property === "mailboxIds" ? mailboxes : keywords;
+        if (value === true) target.add(key!);
+        else target.delete(key!);
+      }
+      if ([...mailboxes].some(each => !store.mailboxes.some(mailbox => mailbox.id === each))) {
+        notUpdated[id] = { type: "invalidProperties" };
+        continue;
+      }
+      email.mailboxIds = [...mailboxes];
+      email.keywords = [...keywords];
+    }
+    return notUpdated;
+  }
+
+  /** Creates a message from an `Email/set` create, as Fastmail stores it. */
+  #create(store: Store, value: Record<string, unknown>): string {
+    const id = `e-new-${this.#nextEmail++}`;
+    const list = (key: string) => ((value[key] ?? []) as { email: string }[]).map(each => each.email);
+    type Part = { type: string; partId?: string; blobId?: string; name?: string; disposition?: string; cid?: string; subParts?: Part[] };
+    const leaves: Part[] = [];
+    const walk = (part: Part) => part.subParts ? part.subParts.forEach(walk) : leaves.push(part);
+    walk(value.bodyStructure as Part);
+    const values = value.bodyValues as Record<string, { value: string }>;
+    const inReplyTo = value.inReplyTo as string[] | undefined;
+    const parent = inReplyTo && store.emails.find(email => email.messageId === inReplyTo[0]);
+    const attachments = leaves.filter(part => part.blobId).map((part, index) => {
+      const known = store.emails.flatMap(email => email.attachments ?? []).find(each => each.blobId === part.blobId);
+      const uploaded = this.blobs.get(part.blobId!);
+      if (known === undefined && uploaded === undefined) throw new Error(`The fake has no blob ${part.blobId}.`);
+      return {
+        partId: `p${index + 1}`, blobId: part.blobId!, name: part.name ?? null, type: part.type,
+        size: uploaded?.byteLength ?? known!.size, disposition: (part.disposition ?? "attachment") as "attachment" | "inline",
+        cid: part.cid ?? null, ...(uploaded ? { content: uploaded } : known?.content ? { content: known.content } : {}),
+      };
+    });
+    store.emails.push({
+      id, threadId: parent ? parent.threadId : `t-new-${id}`,
+      mailboxIds: Object.keys(value.mailboxIds as object),
+      keywords: Object.keys((value.keywords ?? {}) as object),
+      from: list("from")[0] ?? "", to: list("to"), cc: list("cc"), bcc: list("bcc"), replyTo: list("replyTo"),
+      messageId: (value.messageId as string[] | undefined)?.[0], inReplyTo, references: value.references as string[] | undefined,
+      subject: (value.subject as string | undefined) ?? "",
+      receivedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      ...(leaves.some(part => part.partId === "text") ? { text: values.text?.value } : {}),
+      ...(leaves.some(part => part.partId === "html") ? { html: values.html?.value } : {}),
+      attachments,
+    });
+    return id;
+  }
+
   #matches(email: FakeEmail, filter: unknown): boolean {
     if (filter === null || filter === undefined) return true;
     const condition = filter as Record<string, unknown>;
@@ -304,6 +425,11 @@ export class FakeFastmail {
         case "subject": return words(email.subject, value);
         case "text": return words(`${email.from} ${email.subject} ${email.text ?? ""}`, value);
         case "body": return words(email.text ?? "", value);
+        case "header": {
+          const [header, wanted] = value as [string, string];
+          if (header.toLowerCase() !== "message-id") throw new Error(`The fake can't filter on header ${header}.`);
+          return email.messageId !== undefined && email.messageId === wanted.replace(/^<|>$/g, "");
+        }
         default: throw new Error(`The fake can't filter on ${key}.`);
       }
     });
@@ -317,8 +443,12 @@ export class FakeFastmail {
       mailboxIds: Object.fromEntries(email.mailboxIds.map(id => [id, true])),
       from: [address(email.from)],
       to: (email.to ?? []).map(address),
-      cc: null,
-      replyTo: null,
+      cc: (email.cc ?? []).map(address),
+      bcc: (email.bcc ?? []).map(address),
+      replyTo: email.replyTo?.length ? email.replyTo.map(address) : null,
+      messageId: email.messageId === undefined ? null : [email.messageId],
+      inReplyTo: email.inReplyTo ?? null,
+      references: email.references ?? null,
       subject: email.subject,
       receivedAt: email.receivedAt,
       sentAt: email.receivedAt.replace("Z", "+00:00"),

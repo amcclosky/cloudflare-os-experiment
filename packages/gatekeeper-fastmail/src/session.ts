@@ -13,10 +13,13 @@ import { OffsetCursor } from "@gadgets/gatekeeper-kit/cursors";
 import { ResponseTooLargeError } from "@gadgets/gatekeeper-kit/response-body";
 import type { ProvisionalIds } from "@gadgets/gatekeeper-kit/simulation";
 import type { ApprovalQueue, ObservationDescription } from "@gadgets/workshop-shared/gatekeeper";
+import type { ActionFileStore } from "@gadgets/gatekeeper-kit/action-files";
 import {
   foldEmail, foldFolders, pendingEmailIds, provisionalFolderId,
-  type Actions, type FolderChange, type PendingAction,
+  type ActionHost, type Actions, type FolderChange, type PendingAction,
 } from "./actions.js";
+import type { Outbox } from "./outbox.js";
+import type { Letter } from "./compose.js";
 import type { JmapConnection } from "./connection.js";
 import { findFolder, folderNames, readFolders, type Folder } from "./folders.js";
 import {
@@ -28,11 +31,13 @@ import {
   type PdfConverter, type PdfOpener, type PdfRangeReader, type PdfRead,
 } from "./pdf.js";
 import { accountSubresourceId } from "./resources.js";
+import { OutgoingEmailImpl, compose, getDraft, listDrafts, outgoingInfo, pendingReplies, pendingSend } from "./outgoing.js";
 import type {
   Cursor, EmailAddress, EmailContent, FastmailAttachment, FastmailAttachmentEntry,
-  FastmailAttachmentInfo, FastmailEmail, FastmailEmailEntry, FastmailEmailInfo, FastmailFolder,
-  FastmailHeader, FastmailMailboxSession, FastmailPdfText, FastmailScopedSession, FastmailSearch,
-  FastmailSendAsAddress, FastmailThread, FastmailThreadEntry, FastmailThreadInfo,
+  FastmailAttachmentInfo, FastmailComposeOptions, FastmailDraft, FastmailDraftEntry, FastmailDraftInput,
+  FastmailEmail, FastmailEmailEntry, FastmailEmailInfo, FastmailFolder, FastmailHeader,
+  FastmailMailboxSession, FastmailPdfText, FastmailReplyOptions, FastmailScopedSession, FastmailSearch,
+  FastmailSendAsAddress, FastmailSentEmailId, FastmailThread, FastmailThreadEntry, FastmailThreadInfo,
 } from "./types.js";
 
 /** The largest attachment `getContent()` returns, as the agent API documents. */
@@ -49,7 +54,7 @@ const SUMMARY_PROPERTIES = [
 
 // -- JMAP shapes, as far as this module reads them --------------------------------------------
 
-type JmapAddress = { name?: string | null; email?: string | null };
+export type JmapAddress = { name?: string | null; email?: string | null };
 
 type JmapEmail = {
   id: string;
@@ -94,8 +99,8 @@ export type SessionOptions = {
   queue: RpcStub<ApprovalQueue>;
   /** The session's handle on the binding's actions: what it submits, and what it sees pending. */
   actions: ActionSession<Actions>;
-  /** Created folders' provisional IDs, and Fastmail's once they exist. */
-  folders: ProvisionalIds<string>;
+  /** What the binding's actions are applied through: its folder IDs, outbox and files. */
+  host: ActionHost;
   /** The folder a folder connection is bound to, by ID; null for a whole-mailbox connection. */
   folderId(context: MailboxContext): Promise<string | null>;
   /** What reads a PDF attachment's text; absent on a Worker without the Workers AI binding. */
@@ -114,6 +119,8 @@ export class MailboxContext {
   readonly connection: JmapConnection;
   readonly actions: ActionSession<Actions>;
   readonly folders: ProvisionalIds<string>;
+  readonly outbox: Outbox;
+  readonly files: ActionFileStore;
   readonly convertPdf?: PdfConverter;
   readonly #folderId: () => Promise<string | null>;
   #folder?: Promise<string | null>;
@@ -123,7 +130,9 @@ export class MailboxContext {
     this.queue = options.queue;
     this.connection = options.connection;
     this.actions = options.actions;
-    this.folders = options.folders;
+    this.folders = options.host.folders;
+    this.outbox = options.host.outbox;
+    this.files = options.host.files;
     this.convertPdf = options.convertPdf;
     this.#folderId = () => options.folderId(this);
   }
@@ -246,7 +255,7 @@ export async function resolveFolderPath(context: MailboxContext, path: readonly 
 
 // -- Plain data -------------------------------------------------------------------------------
 
-function addresses(list: JmapAddress[] | null | undefined): EmailAddress[] {
+export function addresses(list: JmapAddress[] | null | undefined): EmailAddress[] {
   return (list ?? []).filter(entry => typeof entry.email === "string" && entry.email !== "")
     .map(entry => entry.name ? { address: entry.email!, name: entry.name } : { address: entry.email! });
 }
@@ -259,7 +268,8 @@ function emailInfo(folderId: string | null, email: JmapEmail): FastmailEmailInfo
     threadId: email.threadId,
     folderIds: folderId === null
       ? Object.keys(email.mailboxIds).filter(id => email.mailboxIds[id])
-      : [folderId],
+      // Mail this connection sent opens on it from outside its folder.
+      : email.mailboxIds[folderId] ? [folderId] : [],
     from: addresses(email.from),
     to: addresses(email.to),
     cc: addresses(email.cc),
@@ -786,9 +796,26 @@ export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSessio
     return await emailCursor(this.context, await emailQuery(this.context, search), describeQuery(search));
   }
 
-  /** A message ID is unguessable, so opening one discloses nothing; its reads authorize themselves. */
+  /**
+   * A message ID is unguessable, so opening one discloses nothing; its reads authorize themselves.
+   * The ID a send returned opens what it sent: its pending send until Fastmail has delivered it.
+   */
   async getEmail(id: string): Promise<FastmailEmail> {
-    const email = new EmailImpl(this.context, id);
+    const sent = this.context.outbox.sent(id);
+    if (sent === undefined) {
+      const email = new EmailImpl(this.context, id);
+      await email.read(["id"]);
+      return email;
+    }
+    const letter = sent === null ? pendingSend(this.context, id) : undefined;
+    if (letter !== undefined) return new OutgoingEmailImpl(this.context, letter);
+    // Delivered, though the apply that delivered it may not have lived to record it.
+    const delivered = sent ?? ((await this.context.request(accountId => [
+      ["Email/query", { accountId, filter: { header: ["Message-ID", `<${id}>`] } }, "q"],
+    ])).get("q") as { ids: string[] }).ids[0];
+    if (delivered === undefined) throw new Error("That Fastmail message was not sent.");
+    if (sent === null) this.context.outbox.delivered(id, delivered);
+    const email = new EmailImpl(this.context, delivered, true);
     await email.read(["id"]);
     return email;
   }
@@ -797,6 +824,14 @@ export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSessio
     const thread = new ThreadImpl(this.context, id);
     await thread.visible();
     return thread;
+  }
+
+  async listDrafts(): Promise<Cursor<FastmailDraftEntry>> {
+    return await listDrafts(this.context);
+  }
+
+  async getDraft(id: string): Promise<FastmailDraft> {
+    return await getDraft(this.context, id);
   }
 }
 
@@ -861,11 +896,19 @@ export class MailboxSessionImpl extends ScopedSessionImpl implements FastmailMai
     }
     await this.context.submit("folderDelete", { folderId: folder.id, name: folder.name });
   }
+
+  async send(to: string[], subject: string, body: string, options?: FastmailComposeOptions): Promise<FastmailSentEmailId> {
+    return await compose.send(this.context, to, subject, body, options);
+  }
+
+  async createDraft(draft: FastmailDraftInput): Promise<FastmailDraft> {
+    return await compose.draft(this.context, draft);
+  }
 }
 
 /** One conversation: the messages of it the connection can see. */
 @validateRpc()
-class ThreadImpl extends RpcTarget implements FastmailThread {
+export class ThreadImpl extends RpcTarget implements FastmailThread {
   readonly #context: MailboxContext;
   readonly #id: string;
 
@@ -879,15 +922,15 @@ class ThreadImpl extends RpcTarget implements FastmailThread {
    * Its visible messages, oldest first, as the session's pending changes leave them.
    * @throws When the connection can see none of them.
    */
-  async visible(): Promise<JmapEmail[]> {
+  async visible(properties: string[] = SUMMARY_PROPERTIES): Promise<(JmapEmail & Record<string, unknown>)[]> {
     const results = await this.#context.request(accountId => [
       ["Thread/get", { accountId, ids: [this.#id] }, "t"],
       ["Email/get", {
-        accountId, "#ids": ref("t", "Thread/get", "/list/*/emailIds"), properties: SUMMARY_PROPERTIES,
+        accountId, "#ids": ref("t", "Thread/get", "/list/*/emailIds"), properties,
       }, "e"],
     ]);
     const pending = this.#context.pending();
-    const visible: JmapEmail[] = [];
+    const visible: (JmapEmail & Record<string, unknown>)[] = [];
     for (const email of membersOf(results).get(this.#id) ?? []) {
       const folded = this.#context.fold(email, pending);
       if (await this.#context.canSee(folded)) visible.push(folded);
@@ -906,17 +949,37 @@ class ThreadImpl extends RpcTarget implements FastmailThread {
   }
 
   async emails(): Promise<FastmailEmailEntry[]> {
-    const visible = await this.visible();
-    const folderId = await this.#context.folderId();
-    const entries = visible.map(email => ({
-      info: emailInfo(folderId, email),
-      email: new EmailImpl(this.#context, email.id),
-    }));
+    const entries = await this.#entries(await this.visible(), () => true);
     await this.#context.observe({
       title: "Read a Fastmail conversation",
       description: `Read the ${entries.length} messages of a conversation.`,
     });
     return entries;
+  }
+
+  async emailsVisibleTo(address: string): Promise<FastmailEmailEntry[]> {
+    const wanted = address.trim().toLowerCase();
+    const on = (lists: (JmapAddress[] | null | undefined)[]) =>
+      lists.some(list => addresses(list).some(entry => entry.address.toLowerCase() === wanted));
+    const visible = (await this.visible([...SUMMARY_PROPERTIES, "bcc"]))
+      .filter(email => on([email.from, email.to, email.cc, email.bcc as JmapAddress[] | undefined]));
+    const entries = await this.#entries(visible, letter =>
+      [letter.from, ...letter.to, ...letter.cc, ...letter.bcc].some(each => each.email.toLowerCase() === wanted));
+    await this.#context.observe({
+      title: "Read a Fastmail conversation",
+      description: `Read the ${entries.length} messages of a conversation one person has seen.`,
+    });
+    return entries;
+  }
+
+  /** Entries for `emails`, then for the replies to the conversation being sent that `include` keeps. */
+  async #entries(emails: JmapEmail[], include: (letter: Letter) => boolean): Promise<FastmailEmailEntry[]> {
+    const folderId = await this.#context.folderId();
+    return [
+      ...emails.map(email => ({ info: emailInfo(folderId, email), email: new EmailImpl(this.#context, email.id) })),
+      ...pendingReplies(this.#context, this.#id).filter(include)
+        .map(letter => ({ info: outgoingInfo(letter), email: new OutgoingEmailImpl(this.#context, letter) })),
+    ];
   }
 
   /**
@@ -975,14 +1038,17 @@ class ThreadImpl extends RpcTarget implements FastmailThread {
 
 /** One message. */
 @validateRpc()
-class EmailImpl extends RpcTarget implements FastmailEmail {
+export class EmailImpl extends RpcTarget implements FastmailEmail {
   readonly #context: MailboxContext;
   readonly #id: string;
+  readonly #sentHere: boolean;
 
-  constructor(context: MailboxContext, id: string) {
+  /** @param sentHere Whether this connection sent it, which opens it from outside a bound folder. */
+  constructor(context: MailboxContext, id: string, sentHere = false) {
     super();
     this.#context = context;
     this.#id = id;
+    this.#sentHere = sentHere;
   }
 
   /**
@@ -998,7 +1064,7 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
     ]);
     const found = (results.get("e") as GetResponse<JmapEmail & Record<string, unknown>>).list[0];
     const email = found === undefined ? undefined : this.#context.fold(found);
-    if (email === undefined || !await this.#context.canSee(email)) {
+    if (email === undefined || !this.#sentHere && !await this.#context.canSee(email)) {
       throw new Error("This connection can't see that Fastmail message.");
     }
     return email;
@@ -1046,7 +1112,7 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
     return { ...(text !== undefined ? { text } : {}), ...(html !== undefined ? { html } : {}) };
   }
 
-  // Returns a capability, not data; its reads authorize themselves.
+  /** Returns a capability, not data; its reads authorize themselves. */
   async thread(): Promise<FastmailThread> {
     const email = await this.read(["threadId"]);
     return new ThreadImpl(this.#context, email.threadId);
@@ -1075,7 +1141,11 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
 
   // A change reads the message to know what it changes; it returns nothing, so it observes nothing.
   async #change(change: MessageChange): Promise<void> {
-    await submitChange(this.#context, [await this.read(SUMMARY_PROPERTIES)], change);
+    const email = await this.read(SUMMARY_PROPERTIES);
+    if (!await this.#context.canSee(email)) {
+      throw new Error("This folder connection can't change mail outside its folder.");
+    }
+    await submitChange(this.#context, [email], change);
   }
 
   async archive(): Promise<void> { await this.#change({ kind: "archive" }); }
@@ -1100,6 +1170,30 @@ class EmailImpl extends RpcTarget implements FastmailEmail {
   async #file(method: string, operation: "move" | "add" | "remove", folderId: string) {
     if (await this.#context.folderId() !== null) throw wholeMailboxOnly(method);
     await this.#change({ kind: "file", operation, folderId });
+  }
+
+  async reply(body: string, options?: FastmailReplyOptions): Promise<FastmailSentEmailId> {
+    return await compose.reply(this.#context, this, false, body, options);
+  }
+
+  async replyAll(body: string, options?: FastmailReplyOptions): Promise<FastmailSentEmailId> {
+    return await compose.reply(this.#context, this, true, body, options);
+  }
+
+  async forward(to: string[], body?: string, options?: FastmailComposeOptions): Promise<FastmailSentEmailId> {
+    return await compose.forward(this.#context, this, to, body, options);
+  }
+
+  async createReplyDraft(body: string, options?: FastmailReplyOptions): Promise<FastmailDraft> {
+    return await compose.replyDraft(this.#context, this, false, body, options);
+  }
+
+  async createReplyAllDraft(body: string, options?: FastmailReplyOptions): Promise<FastmailDraft> {
+    return await compose.replyDraft(this.#context, this, true, body, options);
+  }
+
+  async createForwardDraft(to: string[], body?: string, options?: FastmailComposeOptions): Promise<FastmailDraft> {
+    return await compose.forwardDraft(this.#context, this, to, body, options);
   }
 
   /** For an attachment of this message. */

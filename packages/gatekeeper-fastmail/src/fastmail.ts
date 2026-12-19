@@ -6,6 +6,7 @@ import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
 import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
 import { ActionJournal, type BoundActionSet, type TaggedAction } from "@gadgets/gatekeeper-kit/actions";
 import { ProvisionalIds } from "@gadgets/gatekeeper-kit/simulation";
+import { ActionFileStore } from "@gadgets/gatekeeper-kit/action-files";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import type {
   AccountDescription,
@@ -46,6 +47,8 @@ import {
 import type { AccountProps } from "./account.js";
 import { connectUrl } from "./connect.js";
 import { DECLARED_ACTIONS, isProvisionalFolder, type ActionHost, type Actions } from "./actions.js";
+import { MAX_FILE_BYTES } from "./compose.js";
+import { Outbox } from "./outbox.js";
 
 /** Describes the Fastmail service. */
 export function describeFastmailVendor(): VendorDescription {
@@ -55,7 +58,7 @@ export function describeFastmailVendor(): VendorDescription {
     logo: FASTMAIL_ICON,
     color: "#e6f0fa",
     tagline: "Email",
-    description: "Read and organize your Fastmail mail, connected with an API token you create in Fastmail.",
+    description: "Read, organize and send your Fastmail mail, connected with an API token you create in Fastmail.",
   };
 }
 
@@ -77,13 +80,21 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
     return FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId));
   });
 
+  readonly #journal = new ActionJournal<TaggedAction<Actions>>(this.ctx.storage.kv, { namespace: "actions" });
+
   readonly #host: ActionHost = {
     connection: this.#connection,
     folders: new ProvisionalIds<string>(this.ctx.storage.kv, { namespace: "folders:", isProvisional: isProvisionalFolder }),
+    outbox: new Outbox(this.ctx.storage.kv),
+    files: new ActionFileStore(this.ctx.storage, {
+      filePrefix: "files:", allocationPrefix: "fileAllocations:",
+      maxFileBytes: MAX_FILE_BYTES, maxTotalBytes: 256 * 1024 * 1024,
+    }),
+    referencedFiles: () => new Set(this.#journal.listPendingAcrossBranches().flatMap(({ action }) =>
+      "letter" in action.payload ? action.payload.letter.parts.flatMap(part => "file" in part ? [part.file.handle] : []) : [])),
   };
 
-  readonly #actions: BoundActionSet<Actions> = DECLARED_ACTIONS.bind(
-    new ActionJournal<TaggedAction<Actions>>(this.ctx.storage.kv, { namespace: "actions" }), this.#host);
+  readonly #actions: BoundActionSet<Actions> = DECLARED_ACTIONS.bind(this.#journal, this.#host);
 
   async describe(): Promise<ResourceDescription> {
     const { folderPath } = this.ctx.props;
@@ -118,7 +129,7 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
         connection: this.#connection,
         queue,
         actions: await this.#actions.session(queue, branch),
-        folders: this.#host.folders,
+        host: this.#host,
         folderId: reader => this.#folderId(reader),
         convertPdf: pdfConverter(this.env, FASTMAIL_PDF),
       });

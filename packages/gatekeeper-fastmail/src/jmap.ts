@@ -58,18 +58,26 @@ export type JmapMailbox = {
   apiUrl: string;
   /** The RFC 6570 template blobs are downloaded from. Always on a Fastmail host. */
   downloadUrl: string;
+  /** The RFC 6570 template blobs are uploaded to. Always on a Fastmail host. */
+  uploadUrl: string;
+  /** The longest a send may be delayed, in seconds; 0 when delayed send isn't offered. */
+  maxDelayedSend: number;
 };
 
 /** Where a token is sent: the session's own endpoints, and the account they serve. */
-export type JmapEndpoint = Pick<JmapMailbox, "accountId" | "apiUrl" | "downloadUrl"> & { token: string };
+export type JmapEndpoint = Pick<JmapMailbox, "accountId" | "apiUrl" | "downloadUrl" | "uploadUrl"> & { token: string };
 
 type SessionResponse = {
   username?: unknown;
   apiUrl?: unknown;
   downloadUrl?: unknown;
+  uploadUrl?: unknown;
   capabilities?: unknown;
   primaryAccounts?: Record<string, unknown>;
-  accounts?: Record<string, { isReadOnly?: unknown } | undefined>;
+  accounts?: Record<string, {
+    isReadOnly?: unknown;
+    accountCapabilities?: Record<string, { maxDelayedSend?: unknown } | undefined>;
+  } | undefined>;
 };
 
 /**
@@ -108,6 +116,8 @@ export async function readJmapMailbox(token: string): Promise<JmapMailbox> {
     isReadOnly: session.accounts?.[accountId]?.isReadOnly === true,
     apiUrl: fastmailUrl(session.apiUrl, FASTMAIL_API_HOST, "API"),
     downloadUrl: fastmailUrl(session.downloadUrl, FASTMAIL_CONTENT_HOST, "download"),
+    uploadUrl: fastmailUrl(session.uploadUrl, FASTMAIL_API_HOST, "upload"),
+    maxDelayedSend: Number(session.accounts?.[accountId]?.accountCapabilities?.[SUBMISSION_CAPABILITY]?.maxDelayedSend) || 0,
   };
 }
 
@@ -182,7 +192,9 @@ export async function jmapRequest(
       const type = typeof args.type === "string" ? args.type : "serverFail";
       throw new JmapError(type, `Fastmail refused a request (${type}).`);
     }
-    results.set(callId, args);
+    // A call's own response comes first: one that implies another call, as `EmailSubmission/set`
+    // with `onSuccessUpdateEmail` implies an `Email/set`, answers that one under the same ID after it.
+    if (!results.has(callId)) results.set(callId, args);
   }
   for (const [name, , callId] of calls) {
     if (!results.has(callId)) throw new JmapError("serverFail", `Fastmail did not answer ${name}.`);
@@ -224,6 +236,29 @@ export async function jmapOpenDownload(
   }
   if (response.body === null) throw new JmapError("serverFail", "Fastmail's download had no body.");
   return response.body;
+}
+
+/**
+ * Uploads bytes as a blob of the endpoint's account (RFC 8620 §6.1).
+ * @returns The new blob's ID.
+ */
+export async function jmapUpload(endpoint: JmapEndpoint, bytes: Uint8Array, type: string): Promise<string> {
+  const url = endpoint.uploadUrl.replace(/\{accountId\}/g, encodeURIComponent(endpoint.accountId));
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${endpoint.token}`, "Content-Type": type },
+    body: bytes,
+    redirect: "manual",
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (response.status === 401) throw new JmapTokenRefusedError();
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new JmapError(`http-${response.status}`, `Fastmail's upload answered ${response.status}.`);
+  }
+  const { blobId } = await response.json() as { blobId?: unknown };
+  if (typeof blobId !== "string") throw new JmapError("serverFail", "Fastmail's upload named no blob.");
+  return blobId;
 }
 
 /** Fastmail's answer to a download, once it is known to be the blob. */

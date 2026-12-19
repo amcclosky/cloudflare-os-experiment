@@ -1,8 +1,8 @@
 # Fastmail Gatekeeper
 
 A Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, reading,
-archiving, trashing, marking, filing and folder management, observer checks and the folder picker
-all work. Drafts and sending are not built yet. The agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
+archiving, trashing, marking, filing and folder management, drafts and sending, observer checks
+and the folder picker all work. The agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
 `fastmail` when `deployment.jsonc` selects it under `gatekeepers`, building it in this workspace
 (see `docs/customization.md#optional-gatekeepers`).
 
@@ -28,7 +28,7 @@ by folder, and a date alone means midnight UTC. A folder is resolved from its pa
 a binding is used and kept by ID, so renaming or moving it in Fastmail keeps the binding on it.
 Every read is a live JMAP request; nothing is cached.
 
-Every JMAP URL the session names (`apiUrl`, `downloadUrl`) must be HTTPS on a Fastmail host, since
+Every JMAP URL the session names (`apiUrl`, `downloadUrl`, `uploadUrl`) must be HTTPS on a Fastmail host, since
 the token goes with each request. A token Fastmail refuses during a read is treated as dead: the
 Workshop is told once, and reads ask for a reconnect until one lands.
 
@@ -44,11 +44,14 @@ branches adopted: each chat sees only its own pending changes, plus staged ones.
 | `file` | `moveToFolder`, `addToFolder`, `removeFromFolder` | `mailboxIds` set, or one entry added or removed |
 | `markRead`, `flag` | `markRead`/`markUnread`, `flag`/`unflag` | `$seen`, `$flagged` |
 | `folderCreate`, `folderRename`, `folderDelete` | on `FastmailMailboxSession` | `Mailbox/set`, deleting with `onDestroyRemoveEmails: false` |
+| `send` | `send`, `reply`, `replyAll`, `forward`, `FastmailDraft.send` | `Email/set` in Drafts, then `EmailSubmission/set`, whose `onSuccessUpdateEmail` moves it to Sent |
+| `draftCreate`, `draftUpdate`, `draftDelete` | `createDraft`, the `create…Draft` methods, `FastmailDraft` | `Email/set`: a new message per version, the one it replaces destroyed |
 
-Every kind is auto-approvable. Trash and folder delete fall under upstream's rule 1 but are kept
-`true` by the maintainer's decision, as upstream keeps Gmail's trash and label delete: Trash keeps
-mail until it is emptied, and only an empty folder is deleted, which Fastmail enforces too
-(`mailboxHasEmail`).
+Every kind but `send` is auto-approvable. Trash, folder delete and draft delete fall under
+upstream's rule 1 but are kept `true` by the maintainer's decision, as upstream keeps Gmail's
+trash, label delete and draft delete: Trash keeps mail until it is emptied, only an empty folder is
+deleted, which Fastmail enforces too (`mailboxHasEmail`), and a draft was never sent. `send` is
+rule 2: it mails people as the user.
 
 - **Fixed targets.** A change names its messages when it is submitted: a conversation's visible
   messages, up to `lastEmailId` when given, less those it would not change. One that changes
@@ -64,6 +67,39 @@ mail until it is emptied, and only an empty folder is deleted, which Fastmail en
 - **Read-only tokens.** A change is refused before submission when the session reports the account
   `isReadOnly`.
 
+## Drafts and sending
+
+`src/outgoing.ts` makes a letter (`src/compose.ts`) from what the caller gave and submits it; the
+apply makes it in Fastmail.
+
+- **Who it's from.** `from` must be an identity's address, or fall under a wildcard identity;
+  the identity's name, Reply-To and Bcc go with it. Sending needs the token's
+  `urn:ietf:params:jmap:submission` scope; without it every send throws before anything is
+  submitted, and drafts still work from the mailbox's own address.
+- **Replies** go to Reply-To or From, or to the first To of mail the mailbox sent; reply-all adds
+  the original To and Cc, less the mailbox's own addresses. They carry `In-Reply-To` and
+  `References`, so Fastmail threads them. **Forwards** quote the original inline under a
+  forwarded-message header and carry its attachments by blob.
+- **Attachments** the caller gives are kept in the binding's facet storage (the kit's
+  `ActionFileStore`) until the apply uploads them: 10 MiB a file, 50 MB a message, forwarded ones
+  included, which is Fastmail's own limit.
+- **Sent IDs.** A send returns its letter's Message-ID. `getEmail` opens it from the pending send
+  until Fastmail has it, then Fastmail's message, found by the Message-ID the apply recorded or, if
+  that apply didn't live to record it, by a header search. A pending reply shows in its
+  conversation's `emails()`.
+- **Scheduled sends.** `sendAt` holds the message with the `HOLDUNTIL` envelope parameter, up to
+  the account's `maxDelayedSend`; a time within the next minute sends at once.
+- **Never sent twice.** `send` is claimed before it applies (`claimBeforeApply`), and any failure
+  once Fastmail was asked to send is an unknown outcome, left for the user to decide.
+- **Draft IDs.** JMAP messages can't change, so each draft version is a message of its own with a
+  Message-ID of its own. A draft keeps one ID throughout: Fastmail's ID of the message it was first
+  seen as, or `new-draft-<n>` for one the binding started, mapped to its current message by the
+  binding's `Outbox` (`src/outbox.ts`), which also keeps what a message can't carry: the message a
+  reply or forward answers, a forward's note, and its attachments' keys. Draft IDs are the binding's
+  own, so another binding of the same mailbox sees the draft under Fastmail's ID. A folder
+  connection lists only the drafts it started. Saving a draft looks for an earlier attempt's message
+  by its Message-ID first.
+
 Reads overlay the session's pending changes on Fastmail's answer: opened messages and
 conversations, `folderIds` and the read and flag state, folder names and counts, and listings,
 which drop a message a change takes out and serve one a change brings in. A search for words is
@@ -72,7 +108,9 @@ move applies. The overlay reports the same `account/<id>` as any read.
 
 Checked against a real Fastmail account with the gatekeeper's own code: folder create, nested
 create, rename and delete, flag, read, add, remove, move, archive from a folder connection, and
-trash all applied as described.
+trash all applied as described. So did a draft with an attachment, saved, edited and sent to the
+account's own address, and a reply to it, which Fastmail threaded with it; both were deleted
+afterwards. Scheduled sends are checked only against the fake.
 
 ## Choosing what to connect
 
@@ -97,7 +135,8 @@ and pastes it into a connect form, following the kit's "A pasted key instead of 
   the form again with why; an outage shows an error and leaves the form usable.
 - A connection pins the token's primary mail account. A reconnect must paste a token for that same
   account, and its token is staged until the Workshop calls `commitReconnect()`.
-- The token's capabilities are the connection's grant. Tokens don't expire, and Fastmail has no
+- The token's capabilities are the connection's grant. Sending needs its Email submission scope
+  as well; the form says so. Tokens don't expire, and Fastmail has no
   API to revoke one, so disconnecting forgets the token but it keeps working until the user
   deletes it in Fastmail.
 - A first connect left unfinished for the kit's connect timeout deletes its account.

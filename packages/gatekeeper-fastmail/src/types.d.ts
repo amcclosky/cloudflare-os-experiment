@@ -217,6 +217,137 @@ export type FastmailAttachmentEntry = {
   attachment: FastmailAttachment;
 }
 
+/**
+ * One recipient: a bare address, or a display-name form such as `Person <person@example.com>`.
+ * Line breaks and recipient groups are refused.
+ */
+export type EmailRecipient = string;
+
+/**
+ * The ID of a message you sent. Pass it to {@link FastmailScopedSession.getEmail}, which opens it
+ * as soon as the method that sent it returns.
+ *
+ * Until it has been delivered, the message can be read but not changed: it can't be moved,
+ * marked, replied to or forwarded, and those methods throw. A reply already shows in its
+ * conversation's {@link FastmailThread.emails}; new mail and forwards have no conversation yet,
+ * so their {@link FastmailEmail.thread} throws. Keep using this ID: it still opens the message
+ * once it has been delivered, and {@link FastmailEmailInfo.id} then gives Fastmail's own.
+ */
+export type FastmailSentEmailId = string;
+
+/**
+ * A file to attach. Each may hold at most 10 MiB, and a message at most 50 MB of attachments,
+ * forwarded ones included, which is Fastmail's own limit.
+ */
+export type FastmailAttachmentInput = {
+  /** A file name without path separators or control characters, such as `report.pdf`. */
+  filename: string;
+  /** A media type, such as `application/pdf`. Multipart types are refused. */
+  mimeType: string;
+  /** The file's bytes. An empty file is allowed. */
+  content: ArrayBuffer;
+}
+
+/** How a message is sent. */
+export type FastmailSendOptions = {
+  /**
+   * When to send it, as an ISO 8601 timestamp with a time zone, such as
+   * `2026-12-24T09:00:00-05:00`. Fastmail holds the message until then. A time within the next
+   * minute sends it now; one in the past, or further ahead than Fastmail allows (about 500 days),
+   * throws. Without it the message is sent as soon as it is approved.
+   */
+  sendAt?: string;
+}
+
+/** Optional fields for a new message or a forward. */
+export type FastmailComposeOptions = FastmailSendOptions & {
+  /**
+   * The address to send from, one of those {@link FastmailScopedSession.listSendAsAddresses}
+   * returns. The display name, and any Reply-To or Bcc, come from that address's Fastmail
+   * settings. Defaults to the mailbox's own address.
+   */
+  from?: string;
+  cc?: EmailRecipient[];
+  bcc?: EmailRecipient[];
+  /** An HTML version of the plain-text body. */
+  html?: string;
+  /** Files to attach; a forward adds them after the original's attachments. */
+  attachments?: FastmailAttachmentInput[];
+}
+
+/**
+ * Optional fields for a reply. Without any recipient field, the recipients are worked out from
+ * the message replied to. Giving any of `to`, `cc` or `bcc` replaces that whole set, the others
+ * then counting as empty. At least one recipient is needed.
+ */
+export type FastmailReplyOptions = FastmailSendOptions & {
+  /** As {@link FastmailComposeOptions.from}. */
+  from?: string;
+  to?: EmailRecipient[];
+  cc?: EmailRecipient[];
+  bcc?: EmailRecipient[];
+  /** An HTML version of the plain-text body. */
+  html?: string;
+  /** Files to attach. The original's attachments are not copied into a reply. */
+  attachments?: FastmailAttachmentInput[];
+}
+
+/** What a new draft starts with. Every field can be changed later. */
+export type FastmailDraftInput = {
+  /** As {@link FastmailComposeOptions.from}. */
+  from?: string;
+  to?: EmailRecipient[];
+  cc?: EmailRecipient[];
+  bcc?: EmailRecipient[];
+  subject?: string;
+  /** The plain-text body. */
+  text?: string;
+  /** An HTML version of the plain-text body. */
+  html?: string;
+  attachments?: FastmailAttachmentInput[];
+}
+
+/** Fields to replace in a draft. Omitted fields stay as they are. */
+export type FastmailDraftPatch = {
+  /** As {@link FastmailComposeOptions.from}. */
+  from?: string;
+  to?: EmailRecipient[];
+  cc?: EmailRecipient[];
+  bcc?: EmailRecipient[];
+  subject?: string;
+  /** The plain-text body; for a forward, the note above the quoted original. */
+  text?: string;
+  /** The HTML version, or `null` to remove it; for a forward, of the note. */
+  html?: string | null;
+}
+
+/** Metadata describing one draft. */
+export type FastmailDraftInfo = {
+  /** Stable draft ID, which stays the same however often the draft changes. */
+  id: string;
+  from: EmailAddress;
+  to: EmailAddress[];
+  cc: EmailAddress[];
+  bcc: EmailAddress[];
+  subject: string;
+  /** When the draft last changed, as an ISO 8601 timestamp in UTC. */
+  updatedAt: string;
+  /** The message a reply or forward draft was started from. */
+  source?: { kind: "reply" | "forward"; emailId: string };
+}
+
+/** A draft found by a listing, with a capability to read or change it. */
+export type FastmailDraftEntry = {
+  info: FastmailDraftInfo;
+  draft: FastmailDraft;
+}
+
+/** An attachment of a draft, with a capability to read or remove it. */
+export type FastmailDraftAttachmentEntry = {
+  info: FastmailAttachmentInfo;
+  attachment: FastmailDraftAttachment;
+}
+
 // -- Capabilities -----------------------------------------------------------------------------
 
 /**
@@ -228,7 +359,9 @@ export type FastmailAttachmentEntry = {
  *
  * Every change shows at once in what you read: in listings, opened messages and conversations,
  * `folderIds`, `isUnread`, `isFlagged`, and folders and their counts. Every method that changes
- * mail throws on a connection whose token Fastmail gave read-only access.
+ * mail throws on a connection whose token Fastmail gave read-only access. Sending, replying and
+ * forwarding, and sending a draft, also throw on a connection whose token Fastmail gave no
+ * permission to send.
  */
 export interface FastmailScopedSession {
   /** The mailbox's own address, so it can be told apart from other people in a conversation. */
@@ -265,11 +398,23 @@ export interface FastmailScopedSession {
   /** Search messages, newest first. Words are searched as for {@link searchThreads}. */
   searchEmails(search: FastmailSearch): Promise<Cursor<FastmailEmailEntry>>;
 
-  /** Open a message by its ID. Throws if this connection can't see it. */
+  /**
+   * Open a message by its ID, or by the {@link FastmailSentEmailId} a send returned. Throws if
+   * this connection can't see it.
+   */
   getEmail(id: string): Promise<FastmailEmail>;
 
   /** Open a conversation by its ID. Throws if this connection can see none of its messages. */
   getThread(id: string): Promise<FastmailThread>;
+
+  /**
+   * List drafts, newest first. A whole-mailbox connection lists every draft in the mailbox; a
+   * folder connection lists only drafts started through it from a message in its folder.
+   */
+  listDrafts(): Promise<Cursor<FastmailDraftEntry>>;
+
+  /** Open a draft by its {@link FastmailDraftInfo.id}. Throws if this connection can't see it. */
+  getDraft(id: string): Promise<FastmailDraft>;
 }
 
 /** A whole Fastmail mailbox. */
@@ -293,6 +438,16 @@ export interface FastmailMailboxSession extends FastmailScopedSession {
    * folders, and for Fastmail's own folders: move its messages out first.
    */
   deleteFolder(folderId: string): Promise<void>;
+
+  /**
+   * Send a new message. `body` is plain text; `options.html` is its HTML version. At least one
+   * recipient in `to`, `cc` or `bcc` is needed. A copy is kept in Sent.
+   */
+  send(to: EmailRecipient[], subject: string, body: string, options?: FastmailComposeOptions):
+    Promise<FastmailSentEmailId>;
+
+  /** Start a new draft in the Drafts folder. */
+  createDraft(draft: FastmailDraftInput): Promise<FastmailDraft>;
 }
 
 /** One conversation. */
@@ -346,6 +501,13 @@ export interface FastmailThread {
    * only folder of: move it instead. Throws on a folder connection.
    */
   removeFromFolder(folderId: string, lastEmailId?: string): Promise<void>;
+
+  /**
+   * The conversation's visible messages that `address` sent or was sent in To, Cc or Bcc, oldest
+   * first: the history that person has seen, to read before replying to them. Bcc shows only in
+   * copies that kept the Bcc header, lists are not expanded, and the match is exact, ignoring case.
+   */
+  emailsVisibleTo(address: string): Promise<FastmailEmailEntry[]>;
 }
 
 /** One message. */
@@ -389,6 +551,36 @@ export interface FastmailEmail {
 
   /** As {@link FastmailThread.removeFromFolder}, for this message. Throws on a folder connection. */
   removeFromFolder(folderId: string): Promise<void>;
+
+  /**
+   * Reply to the sender: Reply-To when the message has one, else From. To mail the mailbox sent,
+   * reply goes to its first To recipient. `body` is plain text and may be empty. Worked-out
+   * recipients leave out the mailbox's own addresses, original Bcc recipients and repeats. The
+   * reply stays in the message's conversation.
+   */
+  reply(body: string, options?: FastmailReplyOptions): Promise<FastmailSentEmailId>;
+
+  /** Reply to the sender and to the original To and Cc recipients, worked out as for {@link reply}. */
+  replyAll(body: string, options?: FastmailReplyOptions): Promise<FastmailSentEmailId>;
+
+  /**
+   * Forward this message inline: `body` is an optional note above the original, which is quoted
+   * below a forwarded-message header. The original's attachments go with it. At least one
+   * recipient is needed.
+   */
+  forward(to: EmailRecipient[], body?: string, options?: FastmailComposeOptions): Promise<FastmailSentEmailId>;
+
+  /** As {@link reply}, as a draft. */
+  createReplyDraft(body: string, options?: FastmailReplyOptions): Promise<FastmailDraft>;
+
+  /** As {@link replyAll}, as a draft. */
+  createReplyAllDraft(body: string, options?: FastmailReplyOptions): Promise<FastmailDraft>;
+
+  /**
+   * As {@link forward}, as a draft. The original and its attachments stay in the draft and can't
+   * be removed from it; files added to it can.
+   */
+  createForwardDraft(to: EmailRecipient[], body?: string, options?: FastmailComposeOptions): Promise<FastmailDraft>;
 }
 
 /** One attachment of a message. */
@@ -411,4 +603,45 @@ export interface FastmailAttachment {
    * read too when it is up to 32 MiB.
    */
   readPdf(): Promise<FastmailPdfText>;
+}
+
+/** One draft. */
+export interface FastmailDraft {
+  getMetadata(): Promise<FastmailDraftInfo>;
+
+  /** The body as plain text and HTML, whichever the draft has. */
+  getContent(): Promise<EmailContent>;
+
+  /** Its attachments, a forward's original ones included, in order. */
+  attachments(): Promise<FastmailDraftAttachmentEntry[]>;
+
+  /** Attach a file, and return a capability to read or remove it. */
+  addAttachment(input: FastmailAttachmentInput): Promise<FastmailDraftAttachment>;
+
+  /**
+   * Replace some of its fields. A reply draft's subject can't change, so it stays in its
+   * conversation, and a forward's quoted original can't be changed: its `text` and `html` are
+   * the note above it.
+   */
+  update(patch: FastmailDraftPatch): Promise<void>;
+
+  /** Delete the draft without sending it. */
+  delete(): Promise<void>;
+
+  /**
+   * Send the draft: a reply stays in its conversation. It needs at least one recipient. The
+   * draft is gone once sent.
+   */
+  send(options?: FastmailSendOptions): Promise<FastmailSentEmailId>;
+}
+
+/** One attachment of a draft. */
+export interface FastmailDraftAttachment {
+  getMetadata(): Promise<FastmailAttachmentInfo>;
+
+  /** The file's bytes. */
+  getContent(): Promise<ArrayBuffer>;
+
+  /** Remove it from the draft. Throws for a forwarded original's attachment. */
+  remove(): Promise<void>;
 }

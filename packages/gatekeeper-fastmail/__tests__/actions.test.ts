@@ -196,10 +196,13 @@ describe("changing mail", () => {
     expect(await mailbox.actions()).toEqual([]);
   });
 
-  it("lets every kind auto-approve, trash and folder delete included", async () => {
+  it("lets every mailbox change auto-approve, trash and folder delete included", async () => {
     const { id } = await alice();
     const kinds = (await binding(id).autoApprovable()).map(kind => kind.tag).toSorted();
-    expect(kinds).toEqual(["archive", "file", "flag", "folderCreate", "folderDelete", "folderRename", "markRead", "trash"]);
+    expect(kinds).toEqual([
+      "archive", "draftCreate", "draftDelete", "draftUpdate", "file", "flag", "folderCreate", "folderDelete",
+      "folderRename", "markRead", "trash",
+    ]);
   });
 
   it("passes upstream's branch harness", async () => {

@@ -4,18 +4,34 @@
 //
 // Every message change names the messages it changes when it is submitted, so mail that arrives
 // later is never swept in. Every apply is idempotent (a keyword set, a folder added or removed),
-// except creating a folder, which looks for a folder it made on an earlier attempt first.
+// except creating a folder or a draft's message, which looks first for what an earlier attempt
+// made, and sending, which is claimed before it goes out and so never sent twice.
 
-import { buildDescription } from "@gadgets/gatekeeper-kit/action-description";
+import { buildDescription, sanitizeTitle } from "@gadgets/gatekeeper-kit/action-description";
+import type { ActionFileStore } from "@gadgets/gatekeeper-kit/action-files";
 import {
-  ActionApplyError, defineActions, type ActionPresentation, type JournalEntry, type TaggedAction,
+  ActionApplyError, ActionOutcomeUnknownError, defineActions, type ActionPresentation, type JournalEntry,
+  type TaggedAction,
 } from "@gadgets/gatekeeper-kit/actions";
 import type { ProvisionalIds } from "@gadgets/gatekeeper-kit/simulation";
+import { emailObject, type Letter, type LetterAddress } from "./compose.js";
 import type { JmapConnection } from "./connection.js";
 import { readFolders, type Folder } from "./folders.js";
+import { SUBMISSION_CAPABILITY, jmapRequest, jmapUpload } from "./jmap.js";
+import { isProvisionalDraft, type Outbox } from "./outbox.js";
 
-/** What every action is applied through: the connection's token and created folders' IDs. */
-export type ActionHost = { connection: JmapConnection; folders: ProvisionalIds<string> };
+/** What every action is applied through. */
+export type ActionHost = {
+  connection: JmapConnection;
+  /** Created folders' provisional IDs, and Fastmail's once they exist. */
+  folders: ProvisionalIds<string>;
+  /** The drafts and sent mail this binding composed. */
+  outbox: Outbox;
+  /** Files the caller attached, kept until their letter is created. */
+  files: ActionFileStore;
+  /** Every file handle a pending action still names, on any branch. */
+  referencedFiles(): Set<string>;
+};
 
 /** The ID a folder created by a pending action has until Fastmail gives it one. */
 const PROVISIONAL_FOLDER = /^new-folder-\d+$/;
@@ -56,6 +72,12 @@ export type FolderCreate = { ref: string; name: string; parentId: string | null;
 export type FolderRename = { folderId: string; name: string; oldName: string };
 export type FolderDelete = { folderId: string; name: string };
 
+/** Sending a letter, made new or from a draft (`draftId`), which sending then removes. */
+export type Send = { letter: Letter; sendAt: string | null; draftId: string | null };
+/** Making a draft's message: its first, or its next once the draft changes. */
+export type DraftWrite = { draftId: string; letter: Letter };
+export type DraftDelete = { draftId: string; subject: string };
+
 /** Every action, by the name its definition is declared under. Stored records resolve by it. */
 export type Actions = {
   archive: FolderChange;
@@ -66,6 +88,10 @@ export type Actions = {
   folderCreate: FolderCreate;
   folderRename: FolderRename;
   folderDelete: FolderDelete;
+  send: Send;
+  draftCreate: DraftWrite;
+  draftUpdate: DraftWrite;
+  draftDelete: DraftDelete;
 };
 
 export type PendingAction = JournalEntry<TaggedAction<Actions>>;
@@ -193,6 +219,152 @@ function sibling(folders: readonly Folder[], parentId: string | null, name: stri
   return folders.find(folder => folder.parentId === parentId && folder.name === name);
 }
 
+// -- Letters ----------------------------------------------------------------------------------
+
+function formatAddress(address: LetterAddress): string {
+  return address.name ? `${address.name} <${address.email}>` : address.email;
+}
+
+function describeLetter(letter: Letter, intro: string, title: string, sendAt: string | null): ActionPresentation {
+  const builder = buildDescription(intro)
+    .inline("From", formatAddress(letter.from))
+    .list("To", letter.to.map(formatAddress));
+  if (letter.cc.length > 0) builder.list("Cc", letter.cc.map(formatAddress));
+  if (letter.bcc.length > 0) builder.list("Bcc", letter.bcc.map(formatAddress));
+  if (letter.replyTo.length > 0) builder.list("Reply-To", letter.replyTo.map(formatAddress));
+  builder.inline("Subject", letter.subject || "(no subject)");
+  if (sendAt !== null) builder.inline("Send at", sendAt);
+  builder.verbatim("Body", letter.text);
+  if (letter.html !== null) builder.verbatim("HTML body", letter.html, "html");
+  for (const part of letter.parts) {
+    builder.file(part.disposition === "inline" ? "Inline image" : "Attachment", {
+      name: part.name ?? "(unnamed)", mediaType: part.type, size: part.size,
+      ...("file" in part ? { sha256: part.file.digest, origin: "agent" as const } : { origin: "provider" as const }),
+    });
+  }
+  return { title: sanitizeTitle(title), ...builder.finish(), implementsRevert: false };
+}
+
+/** One `Email/set` call, its response. */
+async function setEmails(host: ActionHost, args: Record<string, unknown>) {
+  const results = await host.connection.request(accountId => [["Email/set", { accountId, ...args }, "s"]]);
+  return results.get("s") as {
+    created?: Record<string, { id: string }> | null;
+    notCreated?: Record<string, { type?: string; description?: string }> | null;
+    notDestroyed?: Record<string, { type?: string }> | null;
+  };
+}
+
+/** The folder with `role`, or a refusal saying there is none. */
+async function roleFolder(host: ActionHost, role: string): Promise<string> {
+  const folder = (await readFolders(host.connection)).find(each => each.role === role);
+  if (folder === undefined) throw new ActionApplyError(`This Fastmail account has no ${role} folder.`);
+  return folder.id;
+}
+
+/** Uploads a letter's files, returning each file part's blob by its key. */
+async function uploadFiles(host: ActionHost, letter: Letter): Promise<Map<string, string>> {
+  const blobs = new Map<string, string>();
+  for (const part of letter.parts) {
+    if (!("file" in part)) continue;
+    const bytes = await host.files.read(part.file);
+    blobs.set(part.key, await host.connection.run(endpoint => jmapUpload(endpoint, bytes, part.type)));
+  }
+  return blobs;
+}
+
+/** The message carrying `messageId`, if Fastmail has one: an earlier attempt's, whose reply was lost. */
+async function findByMessageId(host: ActionHost, messageId: string): Promise<string | undefined> {
+  const results = await host.connection.request(accountId => [
+    ["Email/query", { accountId, filter: { header: ["Message-ID", `<${messageId}>`] } }, "q"],
+  ]);
+  return (results.get("q") as { ids: string[] }).ids[0];
+}
+
+/** Makes a draft's message from its letter and drops the one it replaces. */
+async function writeDraft(host: ActionHost, write: DraftWrite): Promise<void> {
+  const previous = host.outbox.current(write.draftId);
+  let emailId = await findByMessageId(host, write.letter.messageId);
+  let blobs: Map<string, string> | undefined;
+  if (emailId === undefined) {
+    const drafts = await roleFolder(host, "drafts");
+    blobs = await uploadFiles(host, write.letter);
+    const result = await setEmails(host, {
+      create: { d: emailObject(write.letter, { [drafts]: true }, { $draft: true, $seen: true }, blobs) },
+    });
+    emailId = result.created?.d?.id;
+    if (emailId === undefined) {
+      const error = result.notCreated?.d;
+      throw new ActionApplyError(`Fastmail refused to save the draft (${error?.type ?? "serverFail"}${error?.description ? `: ${error.description}` : ""}).`);
+    }
+  }
+  // Fastmail stores a blob once by its content, so an attachment keeps its blob in the new message.
+  const keys = Object.fromEntries(write.letter.parts.map(part => ["file" in part ? blobs?.get(part.key) : part.blobId, part.key])
+    .filter((entry): entry is [string, string] => entry[0] !== undefined));
+  host.outbox.moveDraft(write.draftId, emailId, {
+    source: write.letter.source, note: write.letter.note, keys,
+    forwarded: write.letter.parts.flatMap(part => "blobId" in part && part.forwarded ? [part.blobId] : []),
+  });
+  // The draft may have been deleted in Fastmail meanwhile, which leaves nothing to drop.
+  if (previous !== null && previous !== emailId) await setEmails(host, { destroy: [previous] });
+}
+
+/**
+ * Sends a letter: creates its message in Drafts, submits it, which moves it to Sent, and drops the
+ * draft it was sent from. Any failure once Fastmail was asked to send is an unknown outcome.
+ */
+async function sendLetter(host: ActionHost, send: Send): Promise<void> {
+  const { letter } = send;
+  const [drafts, sent] = [await roleFolder(host, "drafts"), await roleFolder(host, "sent")];
+  const blobs = await uploadFiles(host, letter);
+  const previous = send.draftId === null ? null : host.outbox.current(send.draftId);
+  const recipients = [...letter.to, ...letter.cc, ...letter.bcc]
+    .filter((address, index, all) => all.findIndex(each => each.email.toLowerCase() === address.email.toLowerCase()) === index);
+  // A send due within the next minute goes now.
+  const hold = send.sendAt !== null && Date.parse(send.sendAt) > Date.now() + 60_000;
+  let results: Map<string, Record<string, unknown>>;
+  try {
+    results = await host.connection.run(endpoint => jmapRequest(endpoint, [
+      ["Email/set", {
+        accountId: endpoint.accountId,
+        create: { m: emailObject(letter, { [drafts]: true }, { $draft: true, $seen: true }, blobs) },
+      }, "c"],
+      ["EmailSubmission/set", {
+        accountId: endpoint.accountId,
+        create: { s: {
+          identityId: letter.identityId, emailId: "#m",
+          envelope: {
+            mailFrom: { email: letter.from.email, parameters: hold ? { HOLDUNTIL: send.sendAt } : null },
+            rcptTo: recipients.map(address => ({ email: address.email, parameters: null })),
+          },
+        } },
+        onSuccessUpdateEmail: { "#s": {
+          [`mailboxIds/${drafts}`]: null, [`mailboxIds/${sent}`]: true, "keywords/$draft": null,
+        } },
+      }, "s"],
+      ...(previous === null ? [] : [["Email/set", { accountId: endpoint.accountId, destroy: [previous] }, "d"] as const]),
+    ] as [string, Record<string, unknown>, string][], [SUBMISSION_CAPABILITY]));
+  } catch (error) {
+    throw new ActionOutcomeUnknownError("Fastmail was asked to send this email, and its answer was lost, "
+      + "so it may have been sent. Check Sent before sending it again.", { cause: error });
+  }
+  const created = results.get("c") as { created?: Record<string, { id: string }> | null; notCreated?: Record<string, { type?: string; description?: string }> | null };
+  const submitted = results.get("s") as { created?: Record<string, unknown> | null; notCreated?: Record<string, { type?: string; description?: string }> | null };
+  const emailId = created.created?.m?.id;
+  if (emailId === undefined) {
+    const error = created.notCreated?.m;
+    throw new ActionApplyError(`Fastmail refused the email, so nothing was sent (${error?.type ?? "serverFail"}${error?.description ? `: ${error.description}` : ""}).`);
+  }
+  if (!submitted.created?.s) {
+    const error = submitted.notCreated?.s;
+    // Not sent: the message Fastmail kept for it is dropped again.
+    await setEmails(host, { destroy: [emailId] }).catch(() => undefined);
+    throw new ActionApplyError(`Fastmail refused to send the email (${error?.type ?? "serverFail"}${error?.description ? `: ${error.description}` : ""}).`);
+  }
+  host.outbox.delivered(letter.messageId, emailId);
+  if (send.draftId !== null) host.outbox.forgetDraft(send.draftId);
+}
+
 export const DECLARED_ACTIONS = defineActions<ActionHost, Actions>({
   archive: folderChange("archive", "Archive mail"),
   trash: folderChange("trash", "Move mail to Trash"),
@@ -268,11 +440,64 @@ export const DECLARED_ACTIONS = defineActions<ActionHost, Actions>({
       }
     },
   },
+  send: {
+    kind: { tag: "send", label: "Send mail" },
+    // Rule 2: sends mail as the user to people outside the bound mailbox.
+    autoApprovable: false,
+    delivery: "continue-with-simulation",
+    // Never sent twice: a crash mid-send is reported as possibly sent, not retried.
+    claimBeforeApply: true,
+    describe: send => describeLetter(send.letter, send.draftId === null ? "Sends this email." : "Sends this draft.",
+      `Send email: ${send.letter.subject || "(no subject)"}`, send.sendAt),
+    dependsOn: send => send.draftId !== null && isProvisionalDraft(send.draftId) ? [send.draftId] : [],
+    apply: async (send, host) => await sendLetter(host, send),
+  },
+  draftCreate: {
+    kind: { tag: "draftCreate", label: "Create drafts" },
+    autoApprovable: true,
+    delivery: "continue-with-simulation",
+    describe: write => describeLetter(write.letter, "Saves this draft in Drafts.", "Create a Fastmail draft", null),
+    provides: write => [write.draftId],
+    apply: async (write, host) => await writeDraft(host, write),
+  },
+  draftUpdate: {
+    kind: { tag: "draftUpdate", label: "Edit drafts" },
+    autoApprovable: true,
+    delivery: "continue-with-simulation",
+    describe: write => describeLetter(write.letter, "Replaces the draft with this version.", "Edit a Fastmail draft", null),
+    dependsOn: write => isProvisionalDraft(write.draftId) ? [write.draftId] : [],
+    apply: async (write, host) => await writeDraft(host, write),
+  },
+  draftDelete: {
+    kind: { tag: "draftDelete", label: "Delete drafts" },
+    // Rule 1, kept true by the repository maintainer's decision, as upstream keeps Gmail's draft
+    // delete: a draft was never sent, and deleting one is routine upkeep.
+    autoApprovable: true,
+    delivery: "continue-with-simulation",
+    describe: remove => ({
+      title: "Delete a Fastmail draft",
+      ...buildDescription("Deletes a draft without sending it.").inline("Subject", remove.subject || "(no subject)").finish(),
+      implementsRevert: false,
+    }),
+    dependsOn: remove => isProvisionalDraft(remove.draftId) ? [remove.draftId] : [],
+    apply: async (remove, host) => {
+      const current = host.outbox.current(remove.draftId);
+      if (current !== null) {
+        const error = (await setEmails(host, { destroy: [current] })).notDestroyed?.[current];
+        if (error && error.type !== "notFound") {
+          throw new ActionApplyError(`Fastmail refused to delete the draft (${error.type ?? "serverFail"}).`);
+        }
+      }
+      host.outbox.forgetDraft(remove.draftId);
+    },
+  },
 }, {
   // Fenced to the JMAP account pinned at connect, which a reconnect must keep (see
   // `FastmailAccount.submitToken`), so pending changes survive a reconnect to the same mailbox.
   fence: "authority",
-  isResolvedReference: (host, ref) => host.folders.isResolved(ref),
+  isResolvedReference: (host, ref) => isProvisionalDraft(ref) ? host.outbox.current(ref) !== null : host.folders.isResolved(ref),
+  // A file nothing pending names any more is dropped, a capture still being submitted spared.
+  afterResolve: host => host.files.pruneUnreferenced(host.referencedFiles(), Date.now() - 10 * 60 * 1000),
   vendorId: "fastmail",
 });
 
