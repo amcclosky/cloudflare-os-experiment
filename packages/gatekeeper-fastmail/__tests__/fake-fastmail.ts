@@ -11,8 +11,16 @@ import { vi } from "vitest";
 
 export const MAIL = "urn:ietf:params:jmap:mail";
 export const SUBMISSION = "urn:ietf:params:jmap:submission";
+export const CONTACTS = "urn:ietf:params:jmap:contacts";
 
-export type FakeAccount = { username: string; accountId: string; capabilities?: string[] };
+/**
+ * A test account. `contactsAccountId` puts its contacts in another account than its mail, which
+ * a token for a multi-account login can do.
+ */
+export type FakeAccount = { username: string; accountId: string; capabilities?: string[]; contactsAccountId?: string };
+
+/** A JSContact card as the fake stores it: whatever was created, with its ID. */
+export type FakeCard = { id: string; uid: string; [key: string]: unknown };
 
 export const ALICE: FakeAccount = { username: "alice@fastmail.com", accountId: "u1alice" };
 export const BOB: FakeAccount = { username: "bob@fastmail.com", accountId: "u2bob" };
@@ -68,6 +76,14 @@ type Store = {
   /** The oldest state `Email/changes` can still count from, as Fastmail keeps a limited log. */
   oldestState: number;
   pushSubscriptions: FakePushSubscription[];
+  cards: FakeCard[];
+  /** The `ContactCard` state, and what changed at each state since the test began. */
+  cardState: number;
+  cardLog: { state: number; id: string; change: "created" | "updated" | "destroyed" }[];
+  /** The oldest state `ContactCard/changes` can still count from. */
+  oldestCardState: number;
+  /** Whether the token may write the address book. */
+  cardsReadOnly: boolean;
 };
 
 const API_URL = "https://api.fastmail.com/jmap/api/";
@@ -118,6 +134,8 @@ export class FakeFastmail {
   readonly #stores = new Map<string, Store>();
   /** While set, every request fails with this status whatever the token. */
   outage?: number;
+  /** The next request calling this method is carried out, but its answer is lost (a 502). */
+  loseReplyTo?: string;
   /** Every API method called, in order, and every download. */
   readonly calls: string[] = [];
   /** Runs as each download is asked for, before it is answered. */
@@ -135,6 +153,7 @@ export class FakeFastmail {
   #nextMailbox = 1;
   #nextEmail = 1;
   #nextPush = 1;
+  #nextCard = 1;
 
   install(): this {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
@@ -158,7 +177,10 @@ export class FakeFastmail {
   store(owner: FakeAccount): Store {
     let store = this.#stores.get(owner.accountId);
     if (store === undefined) {
-      store = { mailboxes: standardMailboxes(), emails: [], identities: [], state: 0, oldestState: 0, pushSubscriptions: [] };
+      store = {
+        mailboxes: standardMailboxes(), emails: [], identities: [], state: 0, oldestState: 0, pushSubscriptions: [],
+        cards: [], cardState: 0, cardLog: [], oldestCardState: 0, cardsReadOnly: false,
+      };
       this.#stores.set(owner.accountId, store);
     }
     return store;
@@ -169,6 +191,14 @@ export class FakeFastmail {
     const store = this.store(owner);
     store.emails.push({ ...email, createdState: ++store.state });
     this.#stateChanged(owner, store);
+  }
+
+  /** A card the user adds, or changes, in Fastmail's own app: replaces the card with its ID. */
+  putCard(owner: FakeAccount, card: FakeCard): void {
+    const store = this.store(owner);
+    const exists = store.cards.some(each => each.id === card.id);
+    store.cards = [...store.cards.filter(each => each.id !== card.id), structuredClone(card)];
+    store.cardLog.push({ state: ++store.cardState, id: card.id, change: exists ? "updated" : "created" });
   }
 
   /** Posts every queued push to its URL, encrypted, returning each response's status. */
@@ -211,7 +241,10 @@ export class FakeFastmail {
           name: owner.username, isReadOnly: this.readOnly,
           accountCapabilities: capabilities.includes(SUBMISSION) ? { [SUBMISSION]: { maxDelayedSend: 44236800 } } : {},
         } },
-        primaryAccounts: capabilities.includes(MAIL) ? { [MAIL]: owner.accountId } : {},
+        primaryAccounts: {
+          ...(capabilities.includes(MAIL) ? { [MAIL]: owner.accountId } : {}),
+          ...(capabilities.includes(CONTACTS) ? { [CONTACTS]: owner.contactsAccountId ?? owner.accountId } : {}),
+        },
         apiUrl: API_URL,
         downloadUrl: `${DOWNLOAD}{accountId}/{blobId}/{name}?type={type}`,
         uploadUrl: `${UPLOAD}{accountId}/`,
@@ -219,7 +252,13 @@ export class FakeFastmail {
     }
     if (request.url === API_URL && request.method === "POST") {
       if (owner === undefined) return new Response("Unauthorized", { status: 401 });
-      return json(this.#api(owner, await request.json()));
+      const body = await request.json<{ methodCalls: [string, Record<string, unknown>, string][] }>();
+      const answer = this.#api(owner, body);
+      if (this.loseReplyTo !== undefined && body.methodCalls.some(([name]) => name === this.loseReplyTo)) {
+        this.loseReplyTo = undefined;
+        return new Response("Bad gateway", { status: 502 });
+      }
+      return json(answer);
     }
     if (request.url.startsWith(UPLOAD) && request.method === "POST") {
       if (owner === undefined) return new Response("Unauthorized", { status: 401 });
@@ -271,6 +310,10 @@ export class FakeFastmail {
       }
       if (args.accountId !== owner.accountId && !name.startsWith("PushSubscription/")) {
         methodResponses.push(["error", { type: "accountNotFound" }, callId]);
+        continue;
+      }
+      if (name === "ContactCard/changes" && Number(args.sinceState) < store.oldestCardState) {
+        methodResponses.push(["error", { type: "cannotCalculateChanges" }, callId]);
         continue;
       }
       if (name === "Email/changes" && Number(args.sinceState) < store.oldestState) {
@@ -410,9 +453,87 @@ export class FakeFastmail {
       }
       case "Identity/get":
         return { list: store.identities.map((identity, index) => ({ id: `id${index}`, ...identity })) };
+      case "AddressBook/get":
+        return { list: [{
+          id: "ab-personal", name: "Personal", isDefault: true, isSubscribed: true,
+          myRights: { mayRead: true, mayWrite: !store.cardsReadOnly, mayDelete: false, mayShare: false },
+        }] };
+      case "ContactCard/get": {
+        const found = ids === null || ids === undefined ? store.cards : ids.flatMap(id => store.cards.find(card => card.id === id) ?? []);
+        return {
+          state: String(store.cardState), list: structuredClone(found),
+          notFound: (ids ?? []).filter(id => !found.some(card => card.id === id)),
+        };
+      }
+      case "ContactCard/query": {
+        const filter = (args.filter ?? {}) as { uid?: string; kind?: string };
+        const matches = store.cards.filter(card => (filter.uid === undefined || card.uid === filter.uid)
+          && (filter.kind === undefined || (card.kind ?? "individual") === filter.kind));
+        const limit = (args.limit as number | undefined) ?? matches.length;
+        return { ids: matches.slice(0, limit).map(card => card.id), ...(args.calculateTotal ? { total: matches.length } : {}) };
+      }
+      case "ContactCard/changes": {
+        const since = Number(args.sinceState);
+        const log = store.cardLog.filter(entry => entry.state > since);
+        const taken = log.slice(0, (args.maxChanges as number | undefined) ?? log.length);
+        const hasMoreChanges = taken.length < log.length;
+        const pick = (change: string) => [...new Set(taken.filter(entry => entry.change === change).map(entry => entry.id))];
+        return {
+          oldState: String(since), newState: String(hasMoreChanges ? taken.at(-1)!.state : store.cardState), hasMoreChanges,
+          created: pick("created"), updated: pick("updated"), destroyed: pick("destroyed"),
+        };
+      }
+      case "ContactCard/set":
+        return this.#setCards(store, args);
       default:
         throw new Error(`The fake has no ${name}.`);
     }
+  }
+
+  /** `ContactCard/set` (RFC 9610 §3.5): whole cards created, patched by JSON pointer, destroyed. */
+  #setCards(store: Store, args: Record<string, unknown>): unknown {
+    const log = (id: string, change: "created" | "updated" | "destroyed") =>
+      store.cardLog.push({ state: ++store.cardState, id, change });
+    const created: Record<string, { id: string }> = {};
+    const notCreated: Record<string, { type: string }> = {};
+    const notUpdated: Record<string, { type: string }> = {};
+    const notDestroyed: Record<string, { type: string }> = {};
+    for (const [key, value] of Object.entries((args.create ?? {}) as Record<string, FakeCard>)) {
+      if (store.cardsReadOnly) {
+        notCreated[key] = { type: "forbidden" };
+      } else if (!value.uid || store.cards.some(card => card.uid === value.uid)) {
+        notCreated[key] = { type: "invalidProperties" };
+      } else {
+        const id = `card-${this.#nextCard++}`;
+        store.cards.push({ ...structuredClone(value), id });
+        created[key] = { id };
+        log(id, "created");
+      }
+    }
+    for (const [id, patch] of Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>)) {
+      const card = store.cards.find(each => each.id === id);
+      if (card === undefined) {
+        notUpdated[id] = { type: "notFound" };
+        continue;
+      }
+      for (const [path, value] of Object.entries(patch)) {
+        const keys = path.split("/").map(part => part.replaceAll("~1", "/").replaceAll("~0", "~"));
+        let target = card as Record<string, unknown>;
+        for (const key of keys.slice(0, -1)) target = (target[key] ??= {}) as Record<string, unknown>;
+        if (value === null) delete target[keys.at(-1)!];
+        else target[keys.at(-1)!] = structuredClone(value);
+      }
+      log(id, "updated");
+    }
+    for (const id of (args.destroy ?? []) as string[]) {
+      if (store.cards.some(card => card.id === id)) {
+        store.cards = store.cards.filter(card => card.id !== id);
+        log(id, "destroyed");
+      } else {
+        notDestroyed[id] = { type: "notFound" };
+      }
+    }
+    return { created, notCreated, updated: {}, notUpdated, destroyed: [], notDestroyed };
   }
 
   /** `PushSubscription/get` and `/set` (RFC 8620 §7.2), which name no account. */

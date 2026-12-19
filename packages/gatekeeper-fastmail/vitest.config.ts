@@ -47,6 +47,7 @@ export default defineConfig({
           FASTMAIL_ACCOUNT: { className: "FastmailAccount", useSQLite: true },
           FASTMAIL_HOOK_DRIVER: { className: "FastmailHookDriver", useSQLite: true },
           TEST_GATEKEEPER: { className: "TestGatekeeper", useSQLite: true },
+          TEST_CONTACTS_GATEKEEPER: { className: "TestContactsGatekeeper", useSQLite: true },
           TEST_HOOKS: { className: "TestHooks", useSQLite: true },
         },
         bindings: { BASE_URL: "http://localhost:8787/gatekeeper/fastmail" },

@@ -51,7 +51,7 @@
   // Reference: docs/customization.md#optional-gatekeepers
   "gatekeepers": {
     "github": { "name": "cfos-exp-gk-github" },
-    // packages/gatekeeper-fastmail: Fastmail mail, connected with an API token. Its new-mail hooks
+    // packages/gatekeeper-fastmail: Fastmail mail and contacts, connected with an API token. Its new-mail hooks
     // use Fastmail's pushes, which need the Access Bypass on /gatekeeper/fastmail/push/* (the
     // "Cloudflare OS cfos-exp (Fastmail push)" application); without "vars" they poll every minute.
     "fastmail": { "name": "cfos-exp-gk-fastmail", "vars": { "FASTMAIL_HOOK_DELIVERY": "push" } },

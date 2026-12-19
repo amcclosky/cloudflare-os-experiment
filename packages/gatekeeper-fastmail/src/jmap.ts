@@ -11,6 +11,9 @@ export const MAIL_CAPABILITY = "urn:ietf:params:jmap:mail";
 /** The JMAP capability sending needs; a token without it can read but never send. */
 export const SUBMISSION_CAPABILITY = "urn:ietf:params:jmap:submission";
 
+/** The JMAP capability the contacts resource needs (RFC 9610); the token's Contacts scope. */
+export const CONTACTS_CAPABILITY = "urn:ietf:params:jmap:contacts";
+
 const TIMEOUT_MS = 30_000;
 
 /** Fastmail refused the token itself: it was mistyped, deleted, or never was a JMAP token. */
@@ -62,6 +65,10 @@ export type JmapMailbox = {
   uploadUrl: string;
   /** The longest a send may be delayed, in seconds; 0 when delayed send isn't offered. */
   maxDelayedSend: number;
+  /** The token's own contacts account, `primaryAccounts[CONTACTS_CAPABILITY]`, or null without one. */
+  contactsAccountId: string | null;
+  /** Whether Fastmail reports the contacts account as read only. */
+  contactsReadOnly: boolean;
 };
 
 /** Where a token is sent: the session's own endpoints, and the account they serve. */
@@ -109,7 +116,13 @@ export async function readJmapMailbox(token: string): Promise<JmapMailbox> {
   if (typeof session.username !== "string" || session.username === "") {
     throw new Error("Fastmail's JMAP session named no user.");
   }
+  const contacts = session.primaryAccounts?.[CONTACTS_CAPABILITY];
+  const contactsAccountId = capabilities.includes(CONTACTS_CAPABILITY) && typeof contacts === "string" && contacts !== ""
+    ? contacts
+    : null;
   return {
+    contactsAccountId,
+    contactsReadOnly: contactsAccountId !== null && session.accounts?.[contactsAccountId]?.isReadOnly === true,
     accountId,
     username: session.username,
     capabilities,

@@ -1,5 +1,5 @@
 // The Fastmail gatekeeper's Worker classes: the vendor, a connected account (`FastmailUser`), a
-// mailbox binding, and the observer oracle.
+// mailbox binding, a contacts binding, and the observer oracle.
 
 import * as workers from "cloudflare:workers";
 import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
@@ -28,20 +28,26 @@ import type {
   VendorDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
 import { FASTMAIL_PDF, pdfConverter } from "./pdf.js";
-import type { FastmailScopedSession } from "./types.js";
+import type { FastmailContactsSession, FastmailScopedSession } from "./types.js";
 import TYPES from "./types.txt";
 import {
+  CONTACTS_RESOURCE,
+  CONTACTS_URL,
   FASTMAIL_ICON,
   MAILBOX_RESOURCE,
   SUPPORTED_RESOURCES,
+  isContactsUrl,
   mailboxUrl,
   parseAccountSubresourceId,
   parseMailboxUrl,
   type MailboxTarget,
 } from "./resources.js";
 import { JmapConnection } from "./connection.js";
-import { FastmailConfiguratorUI } from "./configurator.js";
+import { FastmailConfiguratorUI, FastmailContactsConfiguratorUI } from "./configurator.js";
 import CONFIGURATOR_HTML from "./generated/fastmail-configurator-ui.txt";
+import CONTACTS_CONFIGURATOR_HTML from "./generated/fastmail-contacts-configurator-ui.txt";
+import { CONTACT_ACTIONS, isProvisionalCard, type ContactActions, type ContactsHost } from "./contacts-actions.js";
+import { ContactBook, ContactsSessionImpl } from "./contacts-session.js";
 import {
   MailboxContext, MailboxSessionImpl, ScopedSessionImpl, deliverNewEmail, resolveFolderPath,
 } from "./session.js";
@@ -62,7 +68,7 @@ export function describeFastmailVendor(): VendorDescription {
     logo: FASTMAIL_ICON,
     color: "#e6f0fa",
     tagline: "Email",
-    description: "Read, organize and send your Fastmail mail, connected with an API token you create in Fastmail.",
+    description: "Read, organize and send your Fastmail mail, and look up and edit your contacts, connected with an API token you create in Fastmail.",
   };
 }
 
@@ -99,6 +105,28 @@ class FastmailHookDeliveryImpl extends RpcTarget implements FastmailHookDelivery
       context.queue[Symbol.dispose]();
     }
   }
+}
+
+// Each observer is asked, live and with its own token, which account is its own mailbox.
+const accountObserverVerifier = observerAccessVerifier({
+  hasCollectionAccess: async (verifier: Fetcher<FastmailVerifierApi>, subresources) => {
+    const own = await verifier.getPrimaryMailAccountId();
+    return subresources.map(id => parseAccountSubresourceId(id) === own);
+  },
+});
+
+/**
+ * Every read, mail or contacts, reports `account/<jmapAccountId>`, and only an observer whose own
+ * connection's primary mail account is that one may see it (see `accountSubresourceId`). An
+ * observer whose account can't be read now makes the whole call throw, never a denial.
+ */
+async function verifyAccountObservers(
+  observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+  subresources: string[],
+): Promise<{ allowedObserverIds: string[] }> {
+  // Refuses any ID this gatekeeper never reports before asking anyone.
+  subresources.forEach(parseAccountSubresourceId);
+  return await accountObserverVerifier(observers, subresources);
 }
 
 /** Props a mailbox binding's Durable Object class is created with. */
@@ -245,26 +273,103 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
     return resolved;
   }
 
-  // Each observer is asked, live and with its own token, which account is its own mailbox.
-  readonly #verifyObserverAccess = observerAccessVerifier({
-    hasCollectionAccess: async (verifier: Fetcher<FastmailVerifierApi>, subresources) => {
-      const own = await verifier.getPrimaryMailAccountId();
-      return subresources.map(id => parseAccountSubresourceId(id) === own);
-    },
-  });
-
-  /**
-   * Every read reports `account/<jmapAccountId>`, and only an observer whose own connection's
-   * primary mail account is that one may see it (see `accountSubresourceId`). An observer whose
-   * account can't be read now makes the whole call throw, never a denial.
-   */
   async verifyObserverAccess(
     observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
     subresources: string[],
   ): Promise<{ allowedObserverIds: string[] }> {
-    // Refuses any ID this gatekeeper never reports before asking anyone.
-    subresources.forEach(parseAccountSubresourceId);
-    return await this.#verifyObserverAccess(observers, subresources);
+    return await verifyAccountObservers(observers, subresources);
+  }
+
+  /** A new gatekeeper: every read reports its subresources, so there is no legacy history. */
+  async getHistoricalSubresources(): Promise<string[]> {
+    return [];
+  }
+
+  /** Compatibility only: observers are checked per read, in verifyObserverAccess(). */
+  async addObserver(_id: string, _user: Fetcher<GatekeeperUserVerifier>): Promise<void> {}
+  /** Compatibility only: there is no observer state to remove. */
+  async removeObserver(_id: string): Promise<void> {}
+
+  /** Applied under the account pinned at connect, which every action is fenced to. */
+  async applyActions(branch: BranchView, actions: number[], _cache: RpcStub<GitCache>): Promise<ApplyActionsResult> {
+    return await this.#actions.applyList(branch, actions, { generation: await this.#connection.accountId() });
+  }
+
+  stageActions(branch: BranchView, actions: number[]): Promise<void> {
+    return this.#actions.stageList(branch, actions);
+  }
+
+  rejectAction(action: number) {
+    return this.#actions.rejectAction(action);
+  }
+
+  /** No action is described as revertible, so the Workshop never asks. */
+  revertAction(action: number): Promise<void> {
+    throw new Error(`Fastmail changes can't be reverted (${action}).`);
+  }
+}
+
+/** A contacts binding: the account's own address book and contact groups. */
+@validateRpc()
+export class FastmailContactsGatekeeper extends DurableObject<Cloudflare.Env, AccountProps>
+  implements Gatekeeper<FastmailContactsSession> {
+  // A fresh account stub per request: sessions and applies can outlive the call that made them.
+  readonly #connection = new JmapConnection(() => {
+    const { FastmailAccount } = this.ctx.exports;
+    return FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId));
+  });
+
+  readonly #journal = new ActionJournal<TaggedAction<ContactActions>>(this.ctx.storage.kv, { namespace: "actions" });
+
+  readonly #host: ContactsHost = {
+    connection: this.#connection,
+    ids: new ProvisionalIds<string>(this.ctx.storage.kv, { namespace: "ids:", isProvisional: isProvisionalCard }),
+  };
+
+  readonly #actions: BoundActionSet<ContactActions> = CONTACT_ACTIONS.bind(this.#journal, this.#host);
+
+  readonly #book = new ContactBook(this.ctx.storage.kv);
+
+  async describe(): Promise<ResourceDescription> {
+    return {
+      url: CONTACTS_URL,
+      title: "Fastmail contacts",
+      snippet: "Look up, search and edit the contacts and contact groups of a Fastmail account.",
+      suggestedBindingName: "FASTMAIL_CONTACTS",
+      tsType: "FastmailContactsSession",
+    };
+  }
+
+  async getTypeScriptTypes(): Promise<string> {
+    return TYPES;
+  }
+
+  async getAutoApprovableActions(): Promise<ActionKind[]> {
+    return this.#actions.autoApprovableKinds();
+  }
+
+  async getAgentCatalog(): Promise<AgentCatalog | null> {
+    return null;
+  }
+
+  async startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<FastmailContactsSession> {
+    const queue = approvalQueue.dup();
+    try {
+      return new ContactsSessionImpl({
+        connection: this.#connection, queue, actions: await this.#actions.session(queue, branch),
+        host: this.#host, book: this.#book,
+      });
+    } catch (error) {
+      queue[Symbol.dispose]();
+      throw error;
+    }
+  }
+
+  async verifyObserverAccess(
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
+  ): Promise<{ allowedObserverIds: string[] }> {
+    return await verifyAccountObservers(observers, subresources);
   }
 
   /** A new gatekeeper: every read reports its subresources, so there is no legacy history. */
@@ -318,26 +423,34 @@ export class FastmailUser extends WorkerEntrypoint<Cloudflare.Env, AccountProps>
   }
 
   async getGatekeeperClassFor(url: string): Promise<{
-    class: DurableObjectClass<Gatekeeper<FastmailScopedSession>>;
+    class: DurableObjectClass<Gatekeeper<FastmailScopedSession | FastmailContactsSession>>;
     resource: SupportedResource;
   }> {
+    const { userObjectId } = this.ctx.props;
+    if (isContactsUrl(url)) {
+      return { class: this.ctx.exports.FastmailContactsGatekeeper({ props: { userObjectId } }), resource: CONTACTS_RESOURCE };
+    }
     const target = parseMailboxUrl(url);
     return {
-      class: this.ctx.exports.FastmailMailboxGatekeeper({
-        props: { ...target, userObjectId: this.ctx.props.userObjectId },
-      }),
+      class: this.ctx.exports.FastmailMailboxGatekeeper({ props: { ...target, userObjectId } }),
       resource: MAILBOX_RESOURCE,
     };
   }
 
-  /** The folder picker. Older Workshops name the type by its URL pattern rather than its ID. */
+  /**
+   * The folder picker, or for contacts a confirmation that the token reaches them. Older
+   * Workshops name the type by its URL pattern rather than its ID.
+   */
   async startResourceConfigurator(resourceTypeId: string): Promise<ResourceConfiguratorFrame> {
-    if (resourceTypeId !== MAILBOX_RESOURCE.id && resourceTypeId !== MAILBOX_RESOURCE.urlPattern) {
-      throw new Error(`Fastmail has no resource type ${resourceTypeId}.`);
-    }
     const { FastmailAccount } = this.ctx.exports;
     const connection = new JmapConnection(
       () => FastmailAccount.get(FastmailAccount.idFromString(this.ctx.props.userObjectId)));
+    if (resourceTypeId === CONTACTS_RESOURCE.id || resourceTypeId === CONTACTS_RESOURCE.urlPattern) {
+      return { iframeHtml: CONTACTS_CONFIGURATOR_HTML, ui: new RpcStub(new FastmailContactsConfiguratorUI(connection)) };
+    }
+    if (resourceTypeId !== MAILBOX_RESOURCE.id && resourceTypeId !== MAILBOX_RESOURCE.urlPattern) {
+      throw new Error(`Fastmail has no resource type ${resourceTypeId}.`);
+    }
     return { iframeHtml: CONFIGURATOR_HTML, ui: new RpcStub(new FastmailConfiguratorUI(connection)) };
   }
 

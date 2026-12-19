@@ -27,8 +27,33 @@ export const MAILBOX_RESOURCE: SupportedResource = {
   icon: FASTMAIL_ICON,
 };
 
+/** The account's own contacts: its personal address book and contact groups. */
+export const CONTACTS_RESOURCE: SupportedResource = {
+  id: "contacts",
+  urlPattern: `${APP_ORIGIN}/contacts/*`,
+  title: "Fastmail Contacts",
+  description: "Look up, search and edit your Fastmail contacts and contact groups.",
+  // Private to the connected account, as the mailbox is (see accountSubresourceId).
+  ownerOnly: true,
+  icon: FASTMAIL_ICON,
+};
+
 /** Every resource type this gatekeeper offers. */
-export const SUPPORTED_RESOURCES: SupportedResource[] = [MAILBOX_RESOURCE];
+export const SUPPORTED_RESOURCES: SupportedResource[] = [MAILBOX_RESOURCE, CONTACTS_RESOURCE];
+
+/** The canonical URL of the contacts resource, Fastmail's own contacts page. */
+export const CONTACTS_URL = `${APP_ORIGIN}/contacts/`;
+
+/** Whether `url` names the contacts resource: Fastmail's contacts page, or any page under it. */
+export function isContactsUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return parsed.origin === APP_ORIGIN && /^\/contacts(?:\/|$)/.test(parsed.pathname);
+}
 
 /**
  * What a mailbox URL binds: the whole mailbox (`folderPath` null), or the folder at `folderPath`,
@@ -124,6 +149,8 @@ function checkFolderName(name: string): void {
  * by its JMAP account ID. The mailbox is private to that account, so only an observer whose own
  * connection's *primary* mail account is this one may see it, whatever folder the binding is
  * narrowed to. Reaching it as a shared account does not count: sharing in JMAP is per folder.
+ * A contacts binding reports the same ID: it reads only the account's own address books, never
+ * the shared one a multi-user Fastmail account offers, which lives in another account.
  * @param accountId The JMAP account ID pinned when the account connected.
  * @returns The encoded subresource ID, `account/<accountId>`.
  */

@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { matchesResourceUrlPattern } from "@gadgets/workshop-shared/gatekeeper";
 import {
+  CONTACTS_RESOURCE,
+  CONTACTS_URL,
   MAILBOX_RESOURCE,
   accountSubresourceId,
+  isContactsUrl,
   mailboxUrl,
   parseAccountSubresourceId,
   parseMailboxUrl,
@@ -77,6 +80,21 @@ describe("mailbox URLs", () => {
   });
 });
 
+describe("contacts URLs", () => {
+  it("bind Fastmail's contacts page, or any page under it, and nothing else", () => {
+    expect(matchesResourceUrlPattern(CONTACTS_RESOURCE.urlPattern, CONTACTS_URL)).toBe(true);
+    for (const url of [CONTACTS_URL, "https://app.fastmail.com/contacts", "https://app.fastmail.com/contacts/group/abc?u=1"]) {
+      expect(isContactsUrl(url), url).toBe(true);
+    }
+    for (const url of [
+      "https://app.fastmail.com/contactsx/", "https://app.fastmail.com/mail/contacts/", "http://app.fastmail.com/contacts/",
+      "https://www.fastmail.com/contacts/", "not a url",
+    ]) {
+      expect(isContactsUrl(url), url).toBe(false);
+    }
+  });
+});
+
 describe("account subresource IDs", () => {
   it("round-trips a JMAP account ID and refuses any other kind of ID", () => {
     const id = accountSubresourceId("u1a2b3c4d");
@@ -92,6 +110,7 @@ describe("agent types", () => {
   it("are the text of types.d.ts", async () => {
     expect(TYPES).toContain("export interface FastmailMailboxSession");
     expect(TYPES).toContain("export interface FastmailScopedSession");
+    expect(TYPES).toContain("export interface FastmailContactsSession");
     // Called directly: the vendor's describe-time methods read neither env nor ctx.
     const vendor = Object.create(GatekeeperVendor.prototype) as GatekeeperVendor;
     expect(await vendor.getTypeScriptTypes()).toBe(TYPES);

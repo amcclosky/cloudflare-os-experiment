@@ -26,8 +26,9 @@ function form(env: Cloudflare.Env, accountId: string, formNonce: string, error?:
   return formPageResponse(connectFormHtml({
     title: "Connect Fastmail",
     intro: "In Fastmail, open Settings, then Privacy & Security, then Manage API tokens, and create a new " +
-      "token. Choose JMAP as its type and give it the Email scope, and Email submission too if " +
-      "this connection may send mail, or Read-only access to keep it from changing anything. " +
+      "token. Choose JMAP as its type and give it the Email scope, Email submission too if " +
+      "this connection may send mail, and Contacts if it may use your contacts, or Read-only " +
+      "access to keep it from changing anything. " +
       "Then paste it here. Fastmail shows a token once.",
     action: `${getBaseUrl(env)}/${accountId}/${SUBMIT_SEGMENT}`,
     nonce: formNonce,

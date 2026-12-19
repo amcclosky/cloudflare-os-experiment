@@ -16,7 +16,7 @@ import type {
 import type { FastmailEmailEntry, FastmailEmailInfo } from "../src/types.js";
 import type { AccountProps, FastmailAccount } from "../src/account.js";
 import {
-  FastmailMailboxGatekeeper, FastmailUser, FastmailVerifier, type MailboxProps,
+  FastmailContactsGatekeeper, FastmailMailboxGatekeeper, FastmailUser, FastmailVerifier, type MailboxProps,
 } from "../src/fastmail.js";
 
 export { default } from "../src/index.js";
@@ -26,6 +26,7 @@ export { PdfRenderer } from "@gadgets/pdf-renderer";
 // alone, so every entrypoint and Durable Object class has to be listed by name here.
 export {
   FastmailAccount,
+  FastmailContactsGatekeeper,
   FastmailHookController,
   FastmailHookDriver,
   FastmailMailboxGatekeeper,
@@ -36,6 +37,12 @@ export {
 
 /** The binding, as the overseer runs it: a facet. */
 export class TestGatekeeper extends FastmailMailboxGatekeeper {}
+
+/** A contacts binding, as the overseer runs it. */
+export class TestContactsGatekeeper extends FastmailContactsGatekeeper {}
+
+/** What a scenario opens: a mailbox binding, or a contacts binding (props without `folderPath`). */
+export type BindingProps = MailboxProps | AccountProps;
 
 /**
  * The verifier entrypoint, reachable for tests: under the capnweb-validate vite plugin a decorated
@@ -194,6 +201,7 @@ export class TestHookInitiator extends WorkerEntrypoint<Cloudflare.Env, { hooks:
 
 type TestExports = {
   TestGatekeeper(options: { props: MailboxProps }): DurableObjectClass;
+  TestContactsGatekeeper(options: { props: AccountProps }): DurableObjectClass;
   TestVerifier(options: { props: AccountProps }): Fetcher;
   TestUser(options: { props: AccountProps }): Fetcher<FastmailUser>;
   TestCallback(options: { props: AccountProps }): Fetcher<GatekeeperConnectCallback>;
@@ -213,12 +221,14 @@ type GatekeeperFacet = {
     Promise<{ allowedObserverIds: string[] }>;
 };
 
-export class TestHooks extends GatekeeperTestHost<MailboxProps, Cloudflare.Env> {
+export class TestHooks extends GatekeeperTestHost<BindingProps, Cloudflare.Env> {
   readonly #queues = new Map<string, RecordingQueue>();
   readonly #hooks = new Map<string, HookState>();
 
-  protected gatekeeperClass(props: MailboxProps): DurableObjectClass<Gatekeeper<unknown>> {
-    return this.#exports.TestGatekeeper({ props }) as DurableObjectClass<Gatekeeper<unknown>>;
+  protected gatekeeperClass(props: BindingProps): DurableObjectClass<Gatekeeper<unknown>> {
+    return ("folderPath" in props
+      ? this.#exports.TestGatekeeper({ props })
+      : this.#exports.TestContactsGatekeeper({ props })) as DurableObjectClass<Gatekeeper<unknown>>;
   }
 
   get #exports(): TestExports {
@@ -234,7 +244,7 @@ export class TestHooks extends GatekeeperTestHost<MailboxProps, Cloudflare.Env> 
    * The binding named `facetName`, made with `props` on first use, storage and all, and reached
    * through the host's `ctx.restore()`, as the overseer reaches it, so its own works too.
    */
-  async #gatekeeper(facetName: string, props: MailboxProps): Promise<GatekeeperFacet> {
+  async #gatekeeper(facetName: string, props: BindingProps): Promise<GatekeeperFacet> {
     return await this.gatekeeper(facetName, props) as unknown as GatekeeperFacet;
   }
 
@@ -253,7 +263,7 @@ export class TestHooks extends GatekeeperTestHost<MailboxProps, Cloudflare.Env> 
   }
 
   /** Opens a session on the binding, on `branch` if given, runs `steps` on it, and returns the last result. */
-  override async run(facetName: string, props: MailboxProps, steps: Step[], branch?: BranchView): Promise<Outcome<unknown>> {
+  override async run(facetName: string, props: BindingProps, steps: Step[], branch?: BranchView): Promise<Outcome<unknown>> {
     return await outcome(async () => {
       const session = await (await this.#gatekeeper(facetName, props)).startSession(this.#queue(facetName), branch);
       let current: unknown = session;
@@ -283,33 +293,35 @@ export class TestHooks extends GatekeeperTestHost<MailboxProps, Cloudflare.Env> 
   }
 
   /** Applies the binding's actions, as the Workshop does once they are approved. */
-  async apply(facetName: string, props: MailboxProps, ids: number[]): Promise<Outcome<ApplyActionsResult>> {
+  async apply(facetName: string, props: BindingProps, ids: number[]): Promise<Outcome<ApplyActionsResult>> {
     return await outcome(async () => (await this.#gatekeeper(facetName, props))
       .applyActions({ branch: null }, ids, new RpcStub(new NoGitCache()) as unknown as RpcStub<GitCache>));
   }
 
-  async reject(facetName: string, props: MailboxProps, id: number): Promise<Outcome<unknown>> {
+  async reject(facetName: string, props: BindingProps, id: number): Promise<Outcome<unknown>> {
     return await outcome(async () => await plain(await (await this.#gatekeeper(facetName, props)).rejectAction(id)));
   }
 
-  async autoApprovable(facetName: string, props: MailboxProps): Promise<ActionKind[]> {
+  async autoApprovable(facetName: string, props: BindingProps): Promise<ActionKind[]> {
     return await plain(await (await this.#gatekeeper(facetName, props)).getAutoApprovableActions()) as ActionKind[];
   }
 
   /**
-   * Upstream's branch harness against the binding: each case submits a folder named by its marker
-   * and reads it back from the folder listing.
+   * Upstream's branch harness against the binding: each case submits a folder (on a contacts
+   * binding, a contact group) named by its marker and reads it back from the listing.
    */
-  async branchHarness(facetName: string, props: MailboxProps): Promise<Outcome<void>> {
+  async branchHarness(facetName: string, props: BindingProps): Promise<Outcome<void>> {
     const facet = await this.#gatekeeper(facetName, props);
     type Session = Record<string, (...args: unknown[]) => Promise<unknown>>;
     return await outcome(() => runBranchHarness<Session>({
       startSession: async (queue, branch) => await facet.startSession(queue, branch) as unknown as Session,
       applyActions: (branch, actions, cache) => facet.applyActions(branch, actions, cache),
       stageActions: (branch, actions) => facet.stageActions(branch, actions),
-      submit: (session, marker) => session.createFolder!(marker),
+      // A contacts binding submits and reads back a contact group instead.
+      submit: (session, marker) => "folderPath" in props ? session.createFolder!(marker) : session.createGroup!(marker),
       reads: async (session, marker) =>
-        ((await session.listFolders!()) as { name: string }[]).some(folder => folder.name === marker),
+        ((await ("folderPath" in props ? session.listFolders! : session.listGroups!)()) as { name: string }[])
+          .some(each => each.name === marker),
     }));
   }
 
@@ -367,7 +379,7 @@ export class TestHooks extends GatekeeperTestHost<MailboxProps, Cloudflare.Env> 
 
   /** `verifyObserverAccess` with each observer's verifier minted for its account. */
   async verifyObserverAccess(
-    facetName: string, props: MailboxProps,
+    facetName: string, props: BindingProps,
     observers: Array<{ id: string; userObjectId: string }>, subresources: string[],
   ): Promise<Outcome<{ allowedObserverIds: string[] }>> {
     return await outcome(async () => (await this.#gatekeeper(facetName, props)).verifyObserverAccess(
@@ -389,6 +401,12 @@ export class TestHooks extends GatekeeperTestHost<MailboxProps, Cloudflare.Env> 
       const result = method === undefined ? undefined : await plain(await ui[method](...args));
       return { htmlLength: frame.iframeHtml.length, ...(method === undefined ? {} : { result }) };
     });
+  }
+
+  /** The resource type the account binds `url` as, as the Workshop asks before binding it. */
+  async resourceTypeFor(userObjectId: string, url: string): Promise<Outcome<string | undefined>> {
+    return await outcome(async () =>
+      (await this.#exports.TestUser({ props: { userObjectId } }).getGatekeeperClassFor(url)).resource.id);
   }
 
   /** Arms a first connect of `userObjectId`, as `GatekeeperVendor.connectAccount()` does. */

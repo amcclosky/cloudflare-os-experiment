@@ -1,14 +1,16 @@
 # Fastmail Gatekeeper
 
-A Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, reading,
-archiving, trashing, marking, filing and folder management, drafts and sending, new-mail hooks,
-observer checks and the folder picker all work. The agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
+A Fastmail mailbox and address book for agents and Gadgets, over JMAP: connecting with an API
+token, reading, archiving, trashing, marking, filing and folder management, drafts and sending,
+new-mail hooks, contacts and contact groups, observer checks and the folder picker all work. The
+agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
 `fastmail` when `deployment.jsonc` selects it under `gatekeepers`, building it in this workspace
 (see `docs/customization.md#optional-gatekeepers`).
 
 ## Resources
 
-One resource type, `mailbox`, addressed by Fastmail web app URLs:
+Two resource types, addressed by Fastmail web app URLs: `contacts`, the address book (see
+[Contacts](#contacts)), and `mailbox`:
 
 | URL | Binds |
 | --- | --- |
@@ -163,7 +165,49 @@ two state changes) decrypted with `src/webpush.ts`. In a production deployment w
 connecting made Fastmail verify a subscription at once, and a message the account sent itself
 reached an enabled hook about a second after the send, once.
 
+## Contacts
+
+The `contacts` resource, `https://app.fastmail.com/contacts/` (any path under it binds the same),
+is the whole address book of the connection's account: every contact and contact group, with no
+binding to one group. A connection to it gets `FastmailContactsSession`, served by its own Durable
+Object class, `FastmailContactsGatekeeper`, over JMAP Contacts (`urn:ietf:params:jmap:contacts`,
+`ContactCard` in Fastmail's JSContact form). Only the token's primary contacts account is read, so
+Fastmail's shared address book, which is another account, is left out. A token without the
+Contacts scope, or whose contacts are in a different account from its mail, is refused with why
+the first time the binding is used.
+
+- **Simplified fields.** A contact shows its name, nicknames, emails, phones, addresses, links,
+  one company, department and job title, a birthday, notes and groups. Fastmail's other card
+  properties are not shown, and an edit keeps them: a patch replaces only the fields it names,
+  and an email, phone or address it keeps by value keeps that entry's labels and other details.
+- **A synced copy.** Each binding keeps the account's cards in its Durable Object storage with the
+  JMAP state they were read at, and every read first brings it up to date with
+  `ContactCard/changes`, reading everything afresh when Fastmail answers
+  `cannotCalculateChanges`. So reads see Fastmail as it is now, and search costs no full download.
+- **Word-prefix search.** `searchContacts` matches the start of any word in a name, nickname,
+  email, phone, company, job title or note, ignoring case and accents, and a phone number by its
+  digits run together.
+  `findContactsByEmail` matches a whole address.
+
+Changes go through the approval queue as kit actions (`src/contacts-actions.ts`), with branches
+adopted, as mail's do:
+
+| Kind | Methods | Auto-approvable |
+| --- | --- | --- |
+| `contactEdit` | `createContact`, `updateContact` | yes |
+| `contactGroupEdit` | `createGroup`, `renameGroup`, `addToGroup`, `removeFromGroup` | yes |
+| `contactDelete` | `deleteContact`, `deleteGroup` | no (upstream's rule 1) |
+
+A new contact or group gets a provisional ID (`new-contact-1`, `new-group-1`) that works in every
+method until Fastmail assigns its own. A create carries the card's UID, so an apply that is retried
+finds the card it already made instead of adding a second. A token with read-only Contacts access
+reads, and its changes throw naming the scope to grant. Contacts have no hook.
+
 ## Choosing what to connect
+
+A contacts connection has nothing to choose: its configurator
+(`src/configurator/fastmail-contacts-configurator-ui.tsx`) shows how many contacts and groups the
+account has, or why the token can't reach them, and binds the address book.
 
 The configurator (`src/configurator/fastmail-configurator-ui.tsx`) is a folder picker: all mail at
 the top, then the folder tree, with Fastmail's own folders first and a search over folder names. The
@@ -187,7 +231,7 @@ and pastes it into a connect form, following the kit's "A pasted key instead of 
 - A connection pins the token's primary mail account. A reconnect must paste a token for that same
   account, and its token is staged until the Workshop calls `commitReconnect()`.
 - The token's capabilities are the connection's grant. Sending needs its Email submission scope
-  as well; the form says so. Tokens don't expire, and Fastmail has no
+  as well, and contacts its Contacts scope; the form says so. Tokens don't expire, and Fastmail has no
   API to revoke one, so disconnecting forgets the token but it keeps working until the user
   deletes it in Fastmail.
 - A first connect left unfinished for the kit's connect timeout deletes its account.
@@ -201,7 +245,9 @@ registers by email.
 
 ## Observers
 
-Changes return nothing, so they record no observation. Every read reports `account/<jmapAccountId>`. The mailbox is private to that Fastmail account, so
+Changes return nothing, so they record no observation. Every read, of mail or contacts, reports
+`account/<jmapAccountId>`. The mailbox and address book are private to that Fastmail account, so
+both Durable Object classes share one check:
 `verifyObserverAccess()` admits only an observer whose own connection's *primary* mail account is
 the same ID, asked live with the observer's own token, and refuses any other ID. Reaching the
 account as one shared with the observer does not count, since JMAP shares folder by folder. An

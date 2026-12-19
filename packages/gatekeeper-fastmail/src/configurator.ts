@@ -10,8 +10,13 @@ import type { JmapConnection } from "./connection.js";
 import type {
   FastmailConfiguratorFolder, FastmailConfiguratorRpc, FastmailConfiguratorStatus,
 } from "./configurator/fastmail-configurator-types.js";
+import type {
+  FastmailContactsConfiguratorRpc, FastmailContactsConfiguratorStatus,
+} from "./configurator/fastmail-contacts-configurator-types.js";
 import { findFolder, folderNames, readFolders, type Folder } from "./folders.js";
-import { mailboxUrl, parseMailboxUrl } from "./resources.js";
+import { CONTACTS_CAPABILITY } from "./jmap.js";
+import { CONTACTS_URL, mailboxUrl, parseMailboxUrl } from "./resources.js";
+import { NO_CONTACTS_MESSAGE } from "./contacts-session.js";
 
 const MAILBOX_REF = "mailbox";
 const FOLDER_REF = /^folder:(.+)$/;
@@ -102,5 +107,38 @@ export class FastmailConfiguratorUI extends RpcTarget implements FastmailConfigu
     const bound = bindFolder(folders, folder);
     if ("unbindable" in bound) throw new Error(bound.unbindable);
     return bound.url;
+  }
+}
+
+/** The contacts frame's server side: whether the token reaches contacts, and how many there are. */
+@validateRpc()
+export class FastmailContactsConfiguratorUI extends RpcTarget implements FastmailContactsConfiguratorRpc {
+  readonly #connection: JmapConnection;
+
+  constructor(connection: JmapConnection) {
+    super();
+    this.#connection = connection;
+  }
+
+  async getStatus(): Promise<FastmailContactsConfiguratorStatus> {
+    try {
+      return await this.#connection.run(async (_, mailbox) => {
+        if (mailbox.contactsAccountId !== mailbox.accountId) return { state: "unavailable", message: NO_CONTACTS_MESSAGE };
+        const results = await this.#connection.request(accountId => [
+          ["ContactCard/query", { accountId, filter: { kind: "group" }, calculateTotal: true, limit: 0 }, "g"],
+          ["ContactCard/query", { accountId, calculateTotal: true, limit: 0 }, "a"],
+        ], [CONTACTS_CAPABILITY]);
+        const groups = (results.get("g") as { total?: number }).total ?? 0;
+        const all = (results.get("a") as { total?: number }).total ?? 0;
+        return { state: "ready", username: mailbox.username, contacts: Math.max(all - groups, 0), groups };
+      });
+    } catch (error) {
+      if (isCredentialsExpired(error)) return { state: "unavailable", message: RECONNECT_MESSAGE };
+      throw error;
+    }
+  }
+
+  async resourceUrl(): Promise<string> {
+    return CONTACTS_URL;
   }
 }

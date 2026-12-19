@@ -4,8 +4,9 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastmailConfiguratorFolder } from "../src/configurator/fastmail-configurator-types";
 import configurator from "../src/configurator/fastmail-configurator-ui";
-import { MAILBOX_RESOURCE } from "../src/resources.js";
-import { ALICE, FakeFastmail, type FakeEmail } from "./fake-fastmail";
+import contactsConfigurator from "../src/configurator/fastmail-contacts-configurator-ui";
+import { CONTACTS_RESOURCE, CONTACTS_URL, MAILBOX_RESOURCE } from "../src/resources.js";
+import { ALICE, CONTACTS, FakeFastmail, MAIL, type FakeEmail } from "./fake-fastmail";
 import { connected, hooks } from "./harness";
 import type { Outcome } from "./worker";
 
@@ -178,5 +179,48 @@ describe("the configurator frame", () => {
     expect(top.items[0]).toMatchObject({ kind: "container", selectable: false });
     const found = await loadItems({ parentId: "mailbox", query: "LAT", cursor: null });
     expect(found.items).toMatchObject([{ id: "folder:later", selectable: true, path: [{ id: "folder:inbox" }] }]);
+  });
+});
+
+describe("the contacts configurator", () => {
+  const ANNE = {
+    username: "anne@fastmail.com", accountId: "u4anne", capabilities: ["urn:ietf:params:jmap:core", MAIL, CONTACTS],
+  };
+
+  it("counts the contacts and groups a connection would bind, and binds the contacts URL", async () => {
+    const fake = new FakeFastmail().install();
+    fake.putCard(ANNE, { id: "c1", uid: "u1", kind: "individual", name: { full: "Joe" } });
+    fake.putCard(ANNE, { id: "c2", uid: "u2", name: { full: "Zoe" } });
+    fake.putCard(ANNE, { id: "g1", uid: "u3", kind: "group", name: { full: "Family" }, members: {} });
+    const id = await connected(fake, ANNE);
+    expect(ok(await open(id, CONTACTS_RESOURCE.urlPattern)).htmlLength).toBeGreaterThan(1000);
+    expect(ok(await open(id, "contacts", ["getStatus"])).result)
+      .toEqual({ state: "ready", username: ANNE.username, contacts: 2, groups: 1 });
+    expect(ok(await open(id, "contacts", ["resourceUrl"])).result).toBe(CONTACTS_URL);
+    // The URL it binds opens the contacts binding, and a mail URL still the mailbox.
+    expect(ok(await hooks().resourceTypeFor(id, CONTACTS_URL))).toBe("contacts");
+    expect(ok(await hooks().resourceTypeFor(id, "https://app.fastmail.com/mail/Projects/"))).toBe("mailbox");
+  });
+
+  it("says when the token can't reach contacts", async () => {
+    const fake = new FakeFastmail().install();
+    const id = await connected(fake, ALICE);
+    expect(ok(await open(id, "contacts", ["getStatus"])).result)
+      .toEqual({ state: "unavailable", message: expect.stringMatching(/Contacts scope/) });
+  });
+
+  it("holds the contacts resource's own URL pattern, and is ready once the connection is", async () => {
+    const contactsSpec = contactsConfigurator as unknown as {
+      render(context: object): unknown;
+      isReady(context: { acceptedResourceUrlPatterns?: string[] }): boolean;
+    };
+    let resolve!: () => void;
+    const loaded = new Promise<void>(done => { resolve = done; });
+    const ui = { getStatus: async () => { setTimeout(resolve); return { state: "ready", username: "a", contacts: 1, groups: 0 }; } };
+    contactsSpec.render({ values: {}, setValues: () => {}, ui, acceptedResourceUrlPatterns: undefined });
+    expect(contactsSpec.isReady({ acceptedResourceUrlPatterns: [CONTACTS_RESOURCE.urlPattern] })).toBe(false);
+    await loaded;
+    expect(contactsSpec.isReady({ acceptedResourceUrlPatterns: [CONTACTS_RESOURCE.urlPattern] })).toBe(true);
+    expect(contactsSpec.isReady({ acceptedResourceUrlPatterns: [MAILBOX_RESOURCE.urlPattern] })).toBe(false);
   });
 });
