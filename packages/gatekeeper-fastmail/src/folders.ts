@@ -3,6 +3,12 @@
 
 import type { JmapConnection } from "./connection.js";
 
+/**
+ * The roles of folders whose mail no new-mail hook delivers: drafts, the mailbox's own sent mail,
+ * junk and trash, even on a connection to one of those folders.
+ */
+export const UNDELIVERED_ROLES: readonly string[] = ["drafts", "sent", "junk", "trash"];
+
 /** One folder, as Fastmail's Mailbox/get returns it. */
 export type Folder = {
   id: string;

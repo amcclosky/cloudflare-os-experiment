@@ -225,7 +225,14 @@ export class FastmailAccount extends DurableObject<Cloudflare.Env> {
    * user deletes it in Fastmail's settings.
    */
   async revoke(): Promise<void> {
-    // Fence first, so nothing in flight can store into the wiped account.
+    // Hooks first, while the token can still delete their push subscription. A driver this can't
+    // reach drops them itself once it finds the connection gone.
+    try {
+      await this.ctx.exports.FastmailHookDriver.getByName(this.ctx.id.toString()).forgetAll();
+    } catch (error) {
+      console.warn({ event: "fastmail.hooks.forget.failed", message: String(error) });
+    }
+    // Then fence, so nothing in flight can store into the wiped account.
     this.#creds.clear();
     discardStagedCredentials<ReconnectStage>(this.ctx.storage.kv);
     await this.ctx.storage.deleteAlarm();

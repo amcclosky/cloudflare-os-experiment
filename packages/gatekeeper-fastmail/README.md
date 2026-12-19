@@ -1,8 +1,8 @@
 # Fastmail Gatekeeper
 
 A Fastmail mailbox for agents and Gadgets, over JMAP: connecting with an API token, reading,
-archiving, trashing, marking, filing and folder management, drafts and sending, observer checks
-and the folder picker all work. The agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
+archiving, trashing, marking, filing and folder management, drafts and sending, new-mail hooks,
+observer checks and the folder picker all work. The agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
 `fastmail` when `deployment.jsonc` selects it under `gatekeepers`, building it in this workspace
 (see `docs/customization.md#optional-gatekeepers`).
 
@@ -112,6 +112,56 @@ trash all applied as described. So did a draft with an attachment, saved, edited
 account's own address, and a reply to it, which Fastmail threaded with it; both were deleted
 afterwards. Scheduled sends are checked only against the fake.
 
+## New-mail hooks
+
+`subscribeNewEmails(hook)`, on a session or a conversation, is Gmail's `subscribeNewMessages`. It
+binds a `FastmailHookController` (`src/hooks.ts`) through the approval queue, and once the user
+enables the hook, each new message reaches the gadget's `receiveEmail({ info, email })`.
+
+- **What counts as new:** a message created in the account after the hook was enabled, arriving
+  in the Inbox (whole mailbox), in the bound folder (folder connection), or in the conversation
+  (conversation hook), including mail a Fastmail rule files there on arrival. Mail moved there
+  later is not new. Drafts, sent mail, Junk and Trash are never delivered.
+- **One driver per connection**, `FastmailHookDriver`, named by the account Durable Object's ID,
+  reads with that connection's token: `Email/changes` since its cursor, with each created
+  message's folders and keywords, in one request. It queues a message only for hooks that watch
+  for it, so mail no hook wants never wakes a workspace. Delivery, retries (eight attempts) and
+  a day's duplicate suppression are the kit's `HookDeliveryQueue`.
+- **The facet decides.** The delivery stub, minted with the facet's `ctx.restore()`, reads the
+  message again with the firing's own queue and branch, folds in pending changes, checks the
+  connection would list it, reports `account/<jmapAccountId>` and only then calls the hook. What
+  the hook changes is filed on the firing's branch, so it belongs to that chat. The kit's
+  `HookRegistry` drops the branch `startHook()` returns, so the driver calls the queue itself.
+- **Lost history:** if Fastmail answers `cannotCalculateChanges`, the driver starts again from
+  now, and mail in the gap is not delivered, as with Gmail's expired history.
+- **Disconnecting** drops the connection's hooks and deletes its push subscription. A driver the
+  disconnect couldn't reach drops them once it finds the connection gone.
+
+### Polling or push
+
+`FASTMAIL_HOOK_DELIVERY` in `gatekeepers.fastmail.vars` chooses how the driver learns of new mail:
+
+| Value | How | Needs |
+| --- | --- | --- |
+| `poll` (default) | `Email/changes` every minute while any hook is enabled | Nothing |
+| `push` | A JMAP `PushSubscription`: Fastmail posts to `<BASE_URL>/push/<account>/<slot>`, and the driver reads `Email/changes` at once; it also polls hourly for any push lost | A Cloudflare Access **Bypass** policy on `<public origin>/gatekeeper/fastmail/push/*` |
+
+Fastmail doesn't document `PushSubscription`, but supports it, only with Web Push encryption (RFC
+8291): it refuses a subscription without keys. The driver makes a P-256 key pair and auth secret
+per subscription and decrypts each push (`src/webpush.ts`); a push those keys didn't encrypt is
+ignored, and one that decrypts only prompts a poll, since it carries no mail. Fastmail verifies a
+subscription by pushing a code, which the driver sends back. Until then, and for an hour, it keeps
+polling every minute; a subscription still unverified after an hour, as behind Access with no
+Bypass, is deleted and made again, and the driver logs `fastmail.hooks.push.unverified`. Fastmail
+sets no expiry; each hourly poll checks the subscription still exists. Switching back to `poll`
+deletes it at the next alarm.
+
+Checked against a real Fastmail account: a hook enabled on the whole mailbox received a message
+the account sent itself 7 seconds after the send applied, once, with one firing (the Sent copy
+started none); both copies were deleted afterwards. Pushes Fastmail encrypted (a verification and
+two state changes) decrypted with `src/webpush.ts`. The driver's push flow end to end ran only
+against the fake, since the test Worker has no public URL.
+
 ## Choosing what to connect
 
 The configurator (`src/configurator/fastmail-configurator-ui.tsx`) is a folder picker: all mail at
@@ -143,7 +193,8 @@ and pastes it into a connect form, following the kit's "A pasted key instead of 
 
 Nothing is registered with Fastmail, so the Worker takes no secrets: `deploy-inputs.json` is `[]`,
 which replaces the OAuth `CLIENT_ID` and `CLIENT_SECRET` every Gatekeeper is otherwise assumed to
-need. Its only var, `BASE_URL`, is the Worker's public base URL, which the deploy sets. OAuth is
+need. `BASE_URL`, the Worker's public base URL, is set by the deploy; `FASTMAIL_HOOK_DELIVERY` (see
+[Polling or push](#polling-or-push)) and the PDF settings below are optional. OAuth is
 deferred: Fastmail refuses an unregistered `https` redirect URI, so it needs a client ID Fastmail
 registers by email.
 

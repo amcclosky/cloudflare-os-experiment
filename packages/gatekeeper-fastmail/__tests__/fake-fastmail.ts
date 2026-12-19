@@ -2,8 +2,11 @@
 // which reaches the gatekeeper because the tests, TestHooks and the Durable Objects all run in one
 // isolate. The JMAP session answers for the tokens a test registers and refuses every other one
 // with 401, as Fastmail does. The API runs the method calls this gatekeeper makes, back-references
-// included, against an in-memory mailbox per account; anything else fails the test.
+// included, against an in-memory mailbox per account; anything else fails the test. Push
+// subscriptions queue the encrypted pushes Fastmail would send, which `sendPushes()` posts to the
+// Worker's own push endpoint.
 
+import { SELF } from "cloudflare:test";
 import { vi } from "vitest";
 
 export const MAIL = "urn:ietf:params:jmap:mail";
@@ -40,6 +43,14 @@ export type FakeEmail = {
   html?: string;
   headers?: { name: string; value: string }[];
   attachments?: FakeAttachment[];
+  /** The account's `Email` state when it was created: 0 for mail there before the test began. */
+  createdState?: number;
+};
+
+/** A push subscription, as `PushSubscription/set` was asked to make it. */
+export type FakePushSubscription = {
+  id: string; url: string; types: string[]; keys: { p256dh: string; auth: string };
+  verificationCode: string; verified: boolean;
 };
 
 export type FakeIdentity = { email: string; name?: string; replyTo?: { email: string }[]; bcc?: { email: string }[] };
@@ -50,7 +61,14 @@ export type FakeSubmission = {
   envelope: { mailFrom: { email: string; parameters: Record<string, string> | null }; rcptTo: { email: string }[] };
 };
 
-type Store = { mailboxes: FakeMailbox[]; emails: FakeEmail[]; identities: FakeIdentity[] };
+type Store = {
+  mailboxes: FakeMailbox[]; emails: FakeEmail[]; identities: FakeIdentity[];
+  /** The `Email` state, which each new message advances. */
+  state: number;
+  /** The oldest state `Email/changes` can still count from, as Fastmail keeps a limited log. */
+  oldestState: number;
+  pushSubscriptions: FakePushSubscription[];
+};
 
 const API_URL = "https://api.fastmail.com/jmap/api/";
 const UPLOAD = "https://api.fastmail.com/jmap/upload/";
@@ -112,8 +130,11 @@ export class FakeFastmail {
   readonly submissions: FakeSubmission[] = [];
   /** Uploaded blobs by ID, which Fastmail names by their content. */
   readonly blobs = new Map<string, Uint8Array>();
+  /** Pushes Fastmail has yet to send, oldest first. */
+  readonly pushes: { url: string; keys: { p256dh: string; auth: string }; payload: object }[] = [];
   #nextMailbox = 1;
   #nextEmail = 1;
+  #nextPush = 1;
 
   install(): this {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
@@ -137,10 +158,39 @@ export class FakeFastmail {
   store(owner: FakeAccount): Store {
     let store = this.#stores.get(owner.accountId);
     if (store === undefined) {
-      store = { mailboxes: standardMailboxes(), emails: [], identities: [] };
+      store = { mailboxes: standardMailboxes(), emails: [], identities: [], state: 0, oldestState: 0, pushSubscriptions: [] };
       this.#stores.set(owner.accountId, store);
     }
     return store;
+  }
+
+  /** A message reaching `owner`'s mailbox now, as a newly created one, pushed to subscribers. */
+  arrive(owner: FakeAccount, email: FakeEmail): void {
+    const store = this.store(owner);
+    store.emails.push({ ...email, createdState: ++store.state });
+    this.#stateChanged(owner, store);
+  }
+
+  /** Posts every queued push to its URL, encrypted, returning each response's status. */
+  async sendPushes(): Promise<number[]> {
+    const statuses: number[] = [];
+    for (const push of this.pushes.splice(0)) {
+      const body = await encryptPush(push.keys, new TextEncoder().encode(JSON.stringify(push.payload)));
+      const response = await SELF.fetch(push.url, { method: "POST", body, headers: { "Content-Encoding": "aes128gcm", TTL: "60" } });
+      await response.arrayBuffer();
+      statuses.push(response.status);
+    }
+    return statuses;
+  }
+
+  #stateChanged(owner: FakeAccount, store: Store): void {
+    for (const subscription of store.pushSubscriptions) {
+      if (!subscription.verified || !subscription.types.includes("Email")) continue;
+      this.pushes.push({
+        url: subscription.url, keys: subscription.keys,
+        payload: { "@type": "StateChange", changed: { [owner.accountId]: { Email: String(store.state) } } },
+      });
+    }
   }
 
   count(name: string): number {
@@ -204,19 +254,33 @@ export class FakeFastmail {
     for (const [name, rawArgs, callId] of body.methodCalls) {
       this.calls.push(name);
       const args: Record<string, unknown> = {};
+      let unresolved = false;
       for (const [key, value] of Object.entries(rawArgs)) {
         if (key.startsWith("#")) {
           const { resultOf, path } = value as { resultOf: string; path: string };
-          args[key.slice(1)] = pointer(results.get(resultOf), path);
+          // A reference to a call that failed, as Fastmail answers it.
+          if (!results.has(resultOf)) unresolved = true;
+          else args[key.slice(1)] = pointer(results.get(resultOf), path);
         } else {
           args[key] = value;
         }
       }
-      if (args.accountId !== owner.accountId) {
+      if (unresolved) {
+        methodResponses.push(["error", { type: "invalidResultReference" }, callId]);
+        continue;
+      }
+      if (args.accountId !== owner.accountId && !name.startsWith("PushSubscription/")) {
         methodResponses.push(["error", { type: "accountNotFound" }, callId]);
         continue;
       }
-      const result = this.#method(store, name, args, results);
+      if (name === "Email/changes" && Number(args.sinceState) < store.oldestState) {
+        methodResponses.push(["error", { type: "cannotCalculateChanges" }, callId]);
+        continue;
+      }
+      const result = name.startsWith("PushSubscription/")
+        ? this.#push(store, name, args)
+        : this.#method(store, name, args, results);
+      if (name === "Email/set" && Object.keys((args.create ?? {}) as object).length > 0) this.#stateChanged(owner, store);
       results.set(callId, result);
       methodResponses.push([name, result, callId]);
       // As Fastmail does, the update a successful send implies answers under the send's call ID.
@@ -251,9 +315,22 @@ export class FakeFastmail {
         const limit = (args.limit as number | undefined) ?? matches.length;
         return { ids: matches.slice(position, position + limit).map(email => email.id) };
       }
+      case "Email/changes": {
+        const since = Number(args.sinceState);
+        const created = store.emails.filter(email => (email.createdState ?? 0) > since)
+          .toSorted((a, b) => a.createdState! - b.createdState!);
+        const taken = created.slice(0, (args.maxChanges as number | undefined) ?? created.length);
+        const hasMoreChanges = taken.length < created.length;
+        return {
+          oldState: String(since),
+          newState: String(hasMoreChanges ? taken.at(-1)!.createdState : store.state),
+          hasMoreChanges, created: taken.map(email => email.id), updated: [], destroyed: [],
+        };
+      }
       case "Email/get": {
         const found = (ids ?? []).flatMap(id => store.emails.find(email => email.id === id) ?? []);
         return {
+          state: String(store.state),
           list: found.map(email => this.#emailObject(email, args.properties as string[])),
           notFound: (ids ?? []).filter(id => !found.some(email => email.id === id)),
         };
@@ -338,6 +415,53 @@ export class FakeFastmail {
     }
   }
 
+  /** `PushSubscription/get` and `/set` (RFC 8620 §7.2), which name no account. */
+  #push(store: Store, name: string, args: Record<string, unknown>): unknown {
+    const ids = args.ids as string[] | null | undefined;
+    if (name === "PushSubscription/get") {
+      const found = store.pushSubscriptions.filter(each => !ids || ids.includes(each.id));
+      return {
+        list: found.map(({ id, url, types }) => ({ id, url, types })),
+        notFound: (ids ?? []).filter(id => !found.some(each => each.id === id)),
+      };
+    }
+    if (name !== "PushSubscription/set") throw new Error(`The fake has no ${name}.`);
+    const created: Record<string, { id: string }> = {};
+    const notCreated: Record<string, { type: string }> = {};
+    for (const [key, value] of Object.entries((args.create ?? {}) as Record<string, Omit<FakePushSubscription, "id">>)) {
+      if (!value.keys) {
+        notCreated[key] = { type: "invalidProperties" };
+        continue;
+      }
+      const subscription: FakePushSubscription = {
+        id: `ps-${this.#nextPush++}`, url: value.url, types: value.types, keys: value.keys,
+        verificationCode: crypto.randomUUID(), verified: false,
+      };
+      store.pushSubscriptions.push(subscription);
+      created[key] = { id: subscription.id };
+      this.pushes.push({ url: subscription.url, keys: subscription.keys, payload: {
+        "@type": "PushVerification", pushSubscriptionId: subscription.id, verificationCode: subscription.verificationCode,
+      } });
+    }
+    const updated: Record<string, null> = {};
+    const notUpdated: Record<string, { type: string }> = {};
+    for (const [id, patch] of Object.entries((args.update ?? {}) as Record<string, { verificationCode?: string }>)) {
+      const subscription = store.pushSubscriptions.find(each => each.id === id);
+      if (subscription === undefined || patch.verificationCode !== subscription.verificationCode) {
+        notUpdated[id] = { type: "invalidProperties" };
+      } else {
+        subscription.verified = true;
+        updated[id] = null;
+      }
+    }
+    const destroyed: string[] = [];
+    for (const id of (args.destroy ?? []) as string[]) {
+      if (store.pushSubscriptions.some(each => each.id === id)) destroyed.push(id);
+      store.pushSubscriptions = store.pushSubscriptions.filter(each => each.id !== id);
+    }
+    return { created, notCreated, updated, notUpdated, destroyed };
+  }
+
   /** Applies `Email/set` updates, returning the ones refused. */
   #update(store: Store, update: Record<string, Record<string, unknown>>): Record<string, { type: string }> {
     const notUpdated: Record<string, { type: string }> = {};
@@ -392,7 +516,7 @@ export class FakeFastmail {
       };
     });
     store.emails.push({
-      id, threadId: parent ? parent.threadId : `t-new-${id}`,
+      id, threadId: parent ? parent.threadId : `t-new-${id}`, createdState: ++store.state,
       mailboxIds: Object.keys(value.mailboxIds as object),
       keywords: Object.keys((value.keywords ?? {}) as object),
       from: list("from")[0] ?? "", to: list("to"), cc: list("cc"), bcc: list("bcc"), replyTo: list("replyTo"),
@@ -469,3 +593,37 @@ export class FakeFastmail {
     return Object.fromEntries(properties.map(property => [property, full[property]]));
   }
 }
+
+const fromBase64url = (text: string) =>
+  Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0));
+
+async function hkdf(salt: Uint8Array, ikm: Uint8Array, info: string | Uint8Array, bytes: number): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  const infoBytes = typeof info === "string" ? new TextEncoder().encode(info) : info;
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info: infoBytes }, key, bytes * 8));
+}
+
+/** Encrypts a push to `keys` as Fastmail does: one `aes128gcm` record (RFC 8291 §3.4). */
+export async function encryptPush(keys: { p256dh: string; auth: string }, plaintext: Uint8Array): Promise<Uint8Array> {
+  const curve = { name: "ECDH", namedCurve: "P-256" };
+  const sender = await crypto.subtle.generateKey(curve, true, ["deriveBits"]) as CryptoKeyPair;
+  const senderPublic = new Uint8Array(await crypto.subtle.exportKey("raw", sender.publicKey) as ArrayBuffer);
+  const receiverPublic = fromBase64url(keys.p256dh);
+  const receiver = await crypto.subtle.importKey("raw", receiverPublic, curve, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "ECDH", public: receiver } as unknown as SubtleCryptoDeriveKeyAlgorithm, sender.privateKey, 256));
+  const info = new Uint8Array([...new TextEncoder().encode("WebPush: info\0"), ...receiverPublic, ...senderPublic]);
+  const ikm = await hkdf(fromBase64url(keys.auth), shared, info, 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, "Content-Encoding: aes128gcm\0", 16);
+  const nonce = await hkdf(salt, ikm, "Content-Encoding: nonce\0", 12);
+  const key = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key,
+    new Uint8Array([...plaintext, 2])));
+  const header = new Uint8Array(21);
+  header.set(salt);
+  new DataView(header.buffer).setUint32(16, 4096);
+  header[20] = senderPublic.length;
+  return new Uint8Array([...header, ...senderPublic, ...ciphertext]);
+}
+

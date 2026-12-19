@@ -22,6 +22,10 @@
     {
       "tag": "v0",
       "new_sqlite_classes": ["FastmailAccount", "FastmailMailboxGatekeeper"]
+    },
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FastmailHookDriver"]
     }
   ],
   "observability": {

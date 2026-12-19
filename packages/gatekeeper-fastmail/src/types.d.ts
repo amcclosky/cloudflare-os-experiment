@@ -1,3 +1,5 @@
+import type { RpcStub } from "cloudflare:workers";
+
 /**
  * Forward-only paginated results. Call `next()` until it returns `null`; dispose the cursor when
  * finished, including when stopping early.
@@ -211,6 +213,19 @@ export type FastmailEmailEntry = {
   email: FastmailEmail;
 }
 
+/** Implemented by a gadget to receive new mail; see {@link FastmailScopedSession.subscribeNewEmails}. */
+export interface FastmailEmailHook {
+  /**
+   * Called with each new message. `entry.email` can read it in full, reply to it and change it,
+   * as a message opened with {@link FastmailScopedSession.getEmail} can, and is released when this
+   * call returns (call `entry.email.thread()` for the rest of the conversation). A message may
+   * arrive more than once or out of order, so key any work on `entry.info.id` to keep it
+   * idempotent. One this throws for is retried with backoff, eight attempts in all. Disabling the
+   * hook ends its retries.
+   */
+  receiveEmail(entry: FastmailEmailEntry): Promise<void>;
+}
+
 /** An attachment of a message, with a capability to read it. */
 export type FastmailAttachmentEntry = {
   info: FastmailAttachmentInfo;
@@ -415,6 +430,43 @@ export interface FastmailScopedSession {
 
   /** Open a draft by its {@link FastmailDraftInfo.id}. Throws if this connection can't see it. */
   getDraft(id: string): Promise<FastmailDraft>;
+
+  /**
+   * Have `hook.receiveEmail()` called with each new message that arrives where {@link listEmails}
+   * lists: in the Inbox for a whole-mailbox connection, or in the folder for a folder connection,
+   * including mail a Fastmail rule files there as it arrives. Mail moved there later is not
+   * delivered, nor are drafts, the mailbox's own sent mail, or mail in Junk or Trash. A message
+   * usually arrives within a minute or two of reaching the mailbox. The hook starts disabled, and
+   * nothing is delivered until the user enables it; mail that arrived before then is not
+   * delivered. Every call creates a distinct hook, so subscribe once for each mailbox or
+   * conversation to watch.
+   *
+   * `hook` must be a persistent stub that restores through a Gadget's `[restore]()` method: inside
+   * the Gadget, create it with `this.ctx.restore(params)`; from `executeCode`, through the Gadget's
+   * binding, as "Persistent Stubs and `ctx.restore()`" in your instructions describes. The
+   * Gadget's `[restore]()` receives those `params` for every delivery, so they can tell its
+   * subscriptions apart. The restored target is a separate object; pass it what it needs from
+   * `[restore]()`, such as `this`, the Gadget.
+   *
+   * @example
+   * // server.js
+   * import { DurableObject, RpcTarget, restore } from "cloudflare:workers";
+   * export class Gadget extends DurableObject {
+   *   async [restore](params) {
+   *     if (params.type === "fastmail") return new Triage();
+   *     throw new TypeError(`Unknown restore type: ${params.type}`);
+   *   }
+   * }
+   * class Triage extends RpcTarget {
+   *   async receiveEmail({ info, email }) {
+   *     if (/urgent/i.test(info.subject)) await email.flag();
+   *   }
+   * }
+   *
+   * // executeCode, where `hook` is a persistent stub for the params `{ type: "fastmail" }`
+   * await env.FASTMAIL.subscribeNewEmails(hook);
+   */
+  subscribeNewEmails(hook: RpcStub<FastmailEmailHook>): Promise<void>;
 }
 
 /** A whole Fastmail mailbox. */
@@ -508,6 +560,13 @@ export interface FastmailThread {
    * copies that kept the Bcc header, lists are not expanded, and the match is exact, ignoring case.
    */
   emailsVisibleTo(address: string): Promise<FastmailEmailEntry[]>;
+
+  /**
+   * As {@link FastmailScopedSession.subscribeNewEmails}, for new messages in this conversation,
+   * whether or not they arrive in the Inbox; on a folder connection, only those arriving in its
+   * folder.
+   */
+  subscribeNewEmails(hook: RpcStub<FastmailEmailHook>): Promise<void>;
 }
 
 /** One message. */

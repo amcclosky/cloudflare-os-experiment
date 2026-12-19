@@ -1,7 +1,8 @@
 // The Fastmail gatekeeper's Worker classes: the vendor, a connected account (`FastmailUser`), a
 // mailbox binding, and the observer oracle.
 
-import { DurableObject, RpcStub, WorkerEntrypoint } from "cloudflare:workers";
+import * as workers from "cloudflare:workers";
+import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import { generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
 import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
 import { ActionJournal, type BoundActionSet, type TaggedAction } from "@gadgets/gatekeeper-kit/actions";
@@ -42,8 +43,11 @@ import { JmapConnection } from "./connection.js";
 import { FastmailConfiguratorUI } from "./configurator.js";
 import CONFIGURATOR_HTML from "./generated/fastmail-configurator-ui.txt";
 import {
-  MailboxContext, MailboxSessionImpl, ScopedSessionImpl, resolveFolderPath,
+  MailboxContext, MailboxSessionImpl, ScopedSessionImpl, deliverNewEmail, resolveFolderPath,
 } from "./session.js";
+import type {
+  FastmailEmailHookTarget, FastmailHookDelivery, FastmailHookParams, FastmailHookProps,
+} from "./hooks.js";
 import type { AccountProps } from "./account.js";
 import { connectUrl } from "./connect.js";
 import { DECLARED_ACTIONS, isProvisionalFolder, type ActionHost, type Actions } from "./actions.js";
@@ -60,6 +64,41 @@ export function describeFastmailVendor(): VendorDescription {
     tagline: "Email",
     description: "Read, organize and send your Fastmail mail, connected with an API token you create in Fastmail.",
   };
+}
+
+// Read off the module: the workers-types this package compiles against lack it.
+const restore = (workers as unknown as { restore: symbol }).restore;
+
+/** A JMAP ID (RFC 8620 §1.2). */
+const JMAP_ID = /^[A-Za-z0-9_-]{1,255}$/;
+
+/**
+ * What a hook's delivery stub restores to: one firing at a time, of a message only if it is new
+ * mail the connection would list (in the hook's conversation, for a conversation hook).
+ */
+@validateRpc()
+class FastmailHookDeliveryImpl extends RpcTarget implements FastmailHookDelivery {
+  readonly #threadId: string | undefined;
+  readonly #open: (queue: RpcStub<ApprovalQueue>, branch: BranchView) => Promise<MailboxContext>;
+
+  constructor(threadId: string | undefined,
+    open: (queue: RpcStub<ApprovalQueue>, branch: BranchView) => Promise<MailboxContext>) {
+    super();
+    this.#threadId = threadId;
+    this.#open = open;
+  }
+
+  async deliver(callback: RpcStub<FastmailEmailHookTarget>, approvalQueue: RpcStub<ApprovalQueue>,
+    branch: BranchView, emailId: string): Promise<void> {
+    if (!JMAP_ID.test(emailId)) throw new TypeError("Invalid Fastmail message ID.");
+    // The firing's own queue and branch: what the hook changes belongs to its chat.
+    const context = await this.#open(approvalQueue, branch);
+    try {
+      await deliverNewEmail(context, this.#threadId, emailId, callback);
+    } finally {
+      context.queue[Symbol.dispose]();
+    }
+  }
 }
 
 /** Props a mailbox binding's Durable Object class is created with. */
@@ -123,24 +162,70 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
   }
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<FastmailScopedSession> {
+    const context = await this.#context(approvalQueue, branch);
+    // A folder connection gets no folder listing, as `describe()` types it.
+    return this.ctx.props.folderPath === null
+      ? new MailboxSessionImpl(context)
+      : new ScopedSessionImpl(context);
+  }
+
+  /** What a hook's delivery stub restores to. `params` can only narrow it, to a conversation. */
+  [restore](params: FastmailHookParams): FastmailHookDelivery {
+    if (params.threadId !== undefined && !JMAP_ID.test(params.threadId)) {
+      throw new TypeError("Invalid Fastmail conversation ID.");
+    }
+    return new FastmailHookDeliveryImpl(params.threadId, (queue, branch) => this.#context(queue, branch));
+  }
+
+  /** A session's context, owning its own `dup()` of `approvalQueue`. */
+  async #context(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<MailboxContext> {
     const queue = approvalQueue.dup();
     try {
-      const context = new MailboxContext({
+      return new MailboxContext({
         connection: this.#connection,
         queue,
         actions: await this.#actions.session(queue, branch),
         host: this.#host,
         folderId: reader => this.#folderId(reader),
         convertPdf: pdfConverter(this.env, FASTMAIL_PDF),
+        subscribe: (context, threadId, hook) => this.#subscribe(context, threadId, hook),
       });
-      // A folder connection gets no folder listing, as `describe()` types it.
-      return this.ctx.props.folderPath === null
-        ? new MailboxSessionImpl(context)
-        : new ScopedSessionImpl(context);
     } catch (error) {
       queue[Symbol.dispose]();
       throw error;
     }
+  }
+
+  /**
+   * Binds a hook for new mail where the connection lists it, or in conversation `threadId`. The
+   * controller carries what the driver filters by; the delivery stub, minted here, decides.
+   */
+  async #subscribe(
+    context: MailboxContext, threadId: string | undefined, hook: RpcStub<FastmailEmailHookTarget>,
+  ): Promise<void> {
+    const { folderPath, userObjectId } = this.ctx.props;
+    const boundFolder = await context.folderId();
+    let folderId = boundFolder;
+    if (threadId === undefined && folderId === null) {
+      folderId = (await context.roles()).get("inbox") ?? null;
+      if (folderId === null) throw new Error("This Fastmail account has no Inbox.");
+    }
+    const params: FastmailHookParams = threadId === undefined ? {} : { threadId };
+    using delivery: RpcStub<FastmailHookDelivery> = await this.ctx.restore(params);
+    const props: FastmailHookProps = {
+      key: crypto.randomUUID(), userObjectId, folderId, ...params, delivery,
+    };
+    const controller = this.ctx.exports.FastmailHookController({ props });
+    const where = folderPath === null ? "the Fastmail Inbox" : `the Fastmail folder ${folderPath.join("/")}`;
+    const watched = threadId === undefined
+      ? `arriving in ${where}`
+      : `arriving in one Fastmail conversation${folderPath === null ? "" : ` in the folder ${folderPath.join("/")}`}`;
+    // Worker RPC's mapped types can't relate the controller's hook type to bindHook's.
+    await context.queue.bindHook(controller as never, hook, {
+      title: "Watch for new Fastmail messages",
+      description: `Call this hook with each new message ${watched}, letting it read that message and ` +
+        "reply to or change it.",
+    });
   }
 
   /**

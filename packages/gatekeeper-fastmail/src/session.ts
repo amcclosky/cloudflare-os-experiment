@@ -21,7 +21,8 @@ import {
 import type { Outbox } from "./outbox.js";
 import type { Letter } from "./compose.js";
 import type { JmapConnection } from "./connection.js";
-import { findFolder, folderNames, readFolders, type Folder } from "./folders.js";
+import { UNDELIVERED_ROLES, findFolder, folderNames, readFolders, type Folder } from "./folders.js";
+import type { FastmailEmailHookTarget } from "./hooks.js";
 import {
   SUBMISSION_CAPABILITY, jmapDownload, jmapOpenDownload, jmapRequest, type JmapCall, type JmapEndpoint,
   type JmapMailbox,
@@ -105,6 +106,8 @@ export type SessionOptions = {
   folderId(context: MailboxContext): Promise<string | null>;
   /** What reads a PDF attachment's text; absent on a Worker without the Workers AI binding. */
   convertPdf?: PdfConverter;
+  /** Binds a new-mail hook for the session's connection, or for one conversation of it. */
+  subscribe(context: MailboxContext, threadId: string | undefined, hook: RpcStub<FastmailEmailHookTarget>): Promise<void>;
 };
 
 /** A read the shared type allows without `subresources`; every read here must name them. */
@@ -123,6 +126,7 @@ export class MailboxContext {
   readonly files: ActionFileStore;
   readonly convertPdf?: PdfConverter;
   readonly #folderId: () => Promise<string | null>;
+  readonly #subscribe: SessionOptions["subscribe"];
   #folder?: Promise<string | null>;
   #roles?: Promise<Map<string, string>>;
 
@@ -135,6 +139,12 @@ export class MailboxContext {
     this.files = options.host.files;
     this.convertPdf = options.convertPdf;
     this.#folderId = () => options.folderId(this);
+    this.#subscribe = options.subscribe;
+  }
+
+  /** Binds a new-mail hook for the connection, or for conversation `threadId`. */
+  subscribe(threadId: string | undefined, hook: RpcStub<FastmailEmailHookTarget>): Promise<void> {
+    return this.#subscribe(this, threadId, hook);
   }
 
   /** The changes this session sees pending, in replay order. Read afresh for every read. */
@@ -833,6 +843,10 @@ export class ScopedSessionImpl extends RpcTarget implements FastmailScopedSessio
   async getDraft(id: string): Promise<FastmailDraft> {
     return await getDraft(this.context, id);
   }
+
+  async subscribeNewEmails(hook: RpcStub<FastmailEmailHookTarget>): Promise<void> {
+    await this.context.subscribe(undefined, hook);
+  }
 }
 
 /** A whole mailbox: the scoped session's reads and changes, and its folders. */
@@ -972,6 +986,12 @@ export class ThreadImpl extends RpcTarget implements FastmailThread {
     return entries;
   }
 
+  /** Checks the connection can see the conversation, which discloses nothing it returns. */
+  async subscribeNewEmails(hook: RpcStub<FastmailEmailHookTarget>): Promise<void> {
+    await this.visible(["id"]);
+    await this.#context.subscribe(this.#id, hook);
+  }
+
   /** Entries for `emails`, then for the replies to the conversation being sent that `include` keeps. */
   async #entries(emails: JmapEmail[], include: (letter: Letter) => boolean): Promise<FastmailEmailEntry[]> {
     const folderId = await this.#context.folderId();
@@ -1037,6 +1057,41 @@ export class ThreadImpl extends RpcTarget implements FastmailThread {
 }
 
 /** One message. */
+/**
+ * Delivers message `emailId` to a new-mail hook's firing, if it is new mail the hook watches for
+ * as the session sees it now: in the conversation `threadId`, where the connection can see it, or
+ * else where the connection lists (its folder, or the Inbox). Drafts, sent mail, junk and trash
+ * are never delivered, nor a message deleted since it arrived. Nothing is read for the hook, or
+ * authorized, unless it is delivered.
+ */
+export async function deliverNewEmail(
+  context: MailboxContext, threadId: string | undefined, emailId: string, hook: RpcStub<FastmailEmailHookTarget>,
+): Promise<void> {
+  const results = await context.request(accountId => [
+    ["Email/get", { accountId, ids: [emailId], properties: SUMMARY_PROPERTIES }, "e"],
+  ]);
+  const found = (results.get("e") as GetResponse<JmapEmail>).list[0];
+  if (found === undefined || found.id !== emailId) return;
+  const email = context.fold(found);
+  if (email.keywords?.$draft === true) return;
+  const roles = await context.roles();
+  const undelivered = UNDELIVERED_ROLES.flatMap(role => roles.get(role) ?? []);
+  if (undelivered.some(id => email.mailboxIds[id] === true)) return;
+  const folderId = await context.folderId();
+  if (threadId !== undefined) {
+    if (email.threadId !== threadId || !visibleIn(folderId, email)) return;
+  } else {
+    const watched = folderId ?? roles.get("inbox");
+    if (watched === undefined || email.mailboxIds[watched] !== true) return;
+  }
+  const info = emailInfo(folderId, email);
+  await context.observe({
+    title: "Read a new Fastmail message",
+    description: "Read the details of a new message this hook watches for.",
+  });
+  await hook.receiveEmail({ info, email: new EmailImpl(context, emailId) });
+}
+
 @validateRpc()
 export class EmailImpl extends RpcTarget implements FastmailEmail {
   readonly #context: MailboxContext;
