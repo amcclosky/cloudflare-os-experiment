@@ -22,6 +22,29 @@ interface HostCapability extends GatekeeperAppThemeHost {
   readonly ui: RpcStub<ProjectsAppApi>;
 }
 
+/**
+ * The Workshop's frame is sandboxed without `allow-forms`, so a browser drops every form
+ * submission before its submit event fires, and the Kumo block's dialogs (create, import, fork)
+ * submit through forms. Submit buttons and Enter in a field dispatch the submit event themselves,
+ * which React's `onSubmit` handlers receive as usual; no handler here navigates, so nothing is lost.
+ */
+function submitForm(form: HTMLFormElement, submitter: HTMLElement | null, event: Event): void {
+  event.preventDefault();
+  form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }));
+}
+document.addEventListener("click", (event) => {
+  const button = (event.target as Element | null)?.closest?.("button, input[type=submit]") as
+    HTMLButtonElement | HTMLInputElement | null;
+  if (!button || button.type !== "submit" || button.disabled || !button.form) return;
+  submitForm(button.form, button, event);
+}, true);
+document.addEventListener("keydown", (event) => {
+  const field = event.target as HTMLInputElement | null;
+  if (event.key !== "Enter" || event.isComposing || field?.tagName !== "INPUT" || !field.form) return;
+  const submitter = field.form.querySelector<HTMLButtonElement>("button[type=submit]:not([disabled])");
+  if (submitter) submitForm(field.form, submitter, event);
+}, true);
+
 const element = document.getElementById("root");
 if (!element) throw new Error("Missing Projects page root.");
 
