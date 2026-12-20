@@ -935,6 +935,50 @@ test("builds this repository's own optional Gatekeeper in its own workspace, and
   assert.ok(deployOrder(config, ownCatalog).includes("gatekeepers.acmemail"));
 });
 
+test("binds an optional Gatekeeper's Artifacts binding to the namespace deployment.jsonc names", async () => {
+  const withRepos = testCatalog();
+  const github = withRepos.offered.find((gatekeeper) => gatekeeper.slug === "github")!;
+  withRepos.offered.push({
+    ...github, slug: "repos", packageName: "gatekeeper-repos", packageDir: "packages/gatekeeper-repos",
+    own: true, secrets: [],
+    config: { ...structuredClone(github.config), artifacts: [{ binding: "REPOS", namespace: "dev-repos" }] },
+  });
+  const selecting = (entry: Record<string, unknown>) => variant((c) => {
+    c.gatekeepers = { github: { name: "acme-gk-github" }, repos: { name: "acme-gk-repos", ...entry } };
+  });
+
+  const generated = generateConfigs(selecting({ artifacts: { namespace: "acme-repos" } }), await baseConfigs(), withRepos);
+  assert.deepEqual(generated.gatekeepers.repos.artifacts, [{ binding: "REPOS", namespace: "acme-repos" }]);
+  assert.equal(generated.gatekeepers.github.artifacts, undefined);
+
+  // The package's own namespace is for local development only: a deployment names its own.
+  assert.throws(() => validateGatekeepers(selecting({}), withRepos),
+    /Missing required deployment value: gatekeepers.repos.artifacts.namespace/);
+  assert.throws(() => validateGatekeepers(variant((c) => {
+    c.gatekeepers = { github: { name: "acme-gk-github", artifacts: { namespace: "acme-repos" } } };
+  }), withRepos), /gatekeepers.github.artifacts: cloudflare-os\/packages\/gatekeeper-github declares no Artifacts binding/);
+});
+
+test("rejects an Artifacts namespace that is malformed or another Gatekeeper's", () => {
+  rejects({ github: { name: "acme-gk-github", artifacts: "acme-repos" } }, /gatekeepers.github.artifacts must be \{ "namespace"/);
+  rejects({ github: { name: "acme-gk-github", artifacts: { namespace: "-repos" } } }, /gatekeepers.github.artifacts must be/);
+  rejects({ github: { name: "acme-gk-github", artifacts: { namespace: "repos", binding: "X" } } },
+    /gatekeepers.github.artifacts must be/);
+  rejects({
+    github: { name: "acme-gk-github", artifacts: { namespace: "shared" } },
+    mcpportal: { name: "acme-gk-mcpportal", artifacts: { namespace: "shared" } },
+  }, /gatekeepers.mcpportal.artifacts.namespace: shared is gatekeepers.github's too/);
+  assert.throws(() => validateConfig(variant((c) => {
+    c.context.artifacts = { enabled: true };
+    c.gatekeepers = { github: { name: "acme-gk-github", artifacts: { namespace: "gatekeeper-context-collections" } } };
+  })), /gatekeeper-context-collections is the Context Gatekeeper's too/);
+  // A disabled Context namespace is no one's.
+  assert.doesNotThrow(() => validateConfig(variant((c) => {
+    c.context.artifacts = { enabled: false, namespace: "repos" };
+    c.gatekeepers = { github: { name: "acme-gk-github", artifacts: { namespace: "repos" } } };
+  })));
+});
+
 test("with the custom Gatekeeper off, deploys nothing of it", async () => {
   const off = variant((c) => {
     // Its names are ignored, so their placeholders are too.
@@ -1083,7 +1127,7 @@ test("rejects a malformed gatekeepers block", () => {
   rejects({ github: "acme-gk-github" }, /gatekeepers.github must be an object/);
   rejects({ github: { name: 42 } }, /gatekeepers.github.name must be a Worker name/);
   rejects({ github: {} }, /gatekeepers.github.name must be a Worker name/);
-  rejects({ github: { name: "acme-gk-github", secrets: {} } }, /only name and vars are allowed, not secrets/);
+  rejects({ github: { name: "acme-gk-github", secrets: {} } }, /only name, vars and artifacts are allowed, not secrets/);
   rejects({ github: { name: "acme-gk-github", vars: [] } }, /gatekeepers.github.vars must be an object/);
   rejects({ github: { name: "acme-gk-github", vars: { GITHUB_ORG: 1 } } }, /gatekeepers.github.vars.GITHUB_ORG must be a string/);
   rejects({ github: { name: "acme-gk-github", vars: { BASE_URL: "https://elsewhere.example.com" } } },

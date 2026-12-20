@@ -104,6 +104,23 @@ test("excludes an own Gatekeeper whose slug upstream already offers, rather than
     /already offers a Gatekeeper with its slug/);
 });
 
+test("offers a Gatekeeper with one Artifacts binding, which upstream's release would refuse, and not one with two", async (t) => {
+  const root = scratchPackages(t, ["gatekeeper-linear", "gatekeeper-x"]);
+  const packages = join(root, "cloudflare-os", "packages");
+  const bind = (name: string, count: number) => {
+    const path = join(packages, name, "wrangler.jsonc");
+    const config = JSON.parse(readFileSync(path, "utf8").replace(/^\s*\/\/.*$/gm, "")) as Record<string, unknown>;
+    config.artifacts = Array.from({ length: count }, (_, index) => ({ binding: `REPOS${index}`, namespace: "dev" }));
+    writeFileSync(path, JSON.stringify(config));
+  };
+  bind("gatekeeper-linear", 1);
+  bind("gatekeeper-x", 2);
+  const catalog = await loadCatalog(root);
+  assert.deepEqual(catalog.offered.map((gatekeeper) => [gatekeeper.slug, gatekeeper.config.artifacts]),
+    [["linear", [{ binding: "REPOS0", namespace: "dev" }]]]);
+  assert.match(catalog.excluded.find((gatekeeper) => gatekeeper.slug === "x")!.reason, /more than one Artifacts binding/);
+});
+
 test("the shared test catalog says what the real one says", async () => {
   const real = await loadCatalog(ROOT);
   const fake = testCatalogWithGitlab();

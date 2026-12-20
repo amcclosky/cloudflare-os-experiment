@@ -261,6 +261,12 @@ export interface GatekeeperEntry {
    * never a secret: those go to the Worker with `wrangler secret put`.
    */
   vars?: Record<string, string>;
+  /**
+   * The Artifacts namespace its Worker's Artifacts binding is bound to: required for a Gatekeeper
+   * that declares one, and refused for any other. Each Gatekeeper names its own, so no two mix
+   * their repos.
+   */
+  artifacts?: { namespace: string };
 }
 
 /**

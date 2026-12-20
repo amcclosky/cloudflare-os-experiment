@@ -134,6 +134,8 @@ function gatekeeperBinding(slug: string): string {
  */
 export const GENERATED_NAME = "wrangler.prod.jsonc";
 const defaultContextArtifactsNamespace = "gatekeeper-context-collections";
+/** What Artifacts accepts as a namespace name. */
+const artifactsNamespacePattern = /^[a-z\d][a-z\d._-]*$/i;
 const accountIdPattern = /^[a-f\d]{32}$/i;
 
 const requiredPaths = [
@@ -433,7 +435,7 @@ export function validateConfig(config: DeploymentConfig): DeploymentConfig {
   const artifactsNamespace = artifactsConfig?.namespace;
   if (artifactsNamespace !== undefined &&
       (typeof artifactsNamespace !== "string" ||
-       !/^[a-z\d][a-z\d._-]*$/i.test(artifactsNamespace))) {
+       !artifactsNamespacePattern.test(artifactsNamespace))) {
     throw new Error("Context Artifacts namespace must be omitted or start with a letter or number and use only letters, numbers, dots, underscores, and hyphens.");
   }
 
@@ -521,6 +523,11 @@ function validateGatekeeperEntries(config: DeploymentConfig): void {
   if (!gatekeepers || typeof gatekeepers !== "object" || Array.isArray(gatekeepers)) {
     throw new Error("gatekeepers must be an object keyed by Gatekeeper slug.");
   }
+  // The Context Gatekeeper's namespace, when it has one, is taken too.
+  const namespaces = new Map<string, string>();
+  if (config.context.artifacts?.enabled) {
+    namespaces.set(config.context.artifacts.namespace ?? defaultContextArtifactsNamespace, "the Context Gatekeeper");
+  }
   for (const [slug, entry] of Object.entries(gatekeepers as Record<string, unknown>)) {
     if (!slugPattern.test(slug) || slug.length > maxSlugLength) {
       throw new Error(
@@ -535,13 +542,30 @@ function validateGatekeeperEntries(config: DeploymentConfig): void {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       throw new Error(`gatekeepers.${slug} must be an object with a name.`);
     }
-    const unknown = Object.keys(entry).filter((key) => key !== "name" && key !== "vars");
+    const unknown = Object.keys(entry).filter((key) => key !== "name" && key !== "vars" && key !== "artifacts");
     if (unknown.length) {
-      throw new Error(`gatekeepers.${slug}: only name and vars are allowed, not ${unknown.join(", ")}.`);
+      throw new Error(`gatekeepers.${slug}: only name, vars and artifacts are allowed, not ${unknown.join(", ")}.`);
     }
-    const { name, vars } = entry as { name?: unknown; vars?: unknown };
+    const { name, vars, artifacts } = entry as { name?: unknown; vars?: unknown; artifacts?: unknown };
     if (typeof name !== "string" || !name) {
       throw new Error(`gatekeepers.${slug}.name must be a Worker name.`);
+    }
+    if (artifacts !== undefined) {
+      const namespace = artifacts && typeof artifacts === "object" && !Array.isArray(artifacts)
+        && Object.keys(artifacts).every((key) => key === "namespace")
+        ? (artifacts as { namespace?: unknown }).namespace : undefined;
+      if (typeof namespace !== "string" || !artifactsNamespacePattern.test(namespace)) {
+        throw new Error(
+          `gatekeepers.${slug}.artifacts must be { "namespace": "<name>" }, the name starting with a letter or ` +
+          "number and using only letters, numbers, dots, underscores, and hyphens.");
+      }
+      const owner = namespaces.get(namespace);
+      if (owner) {
+        throw new Error(
+          `gatekeepers.${slug}.artifacts.namespace: ${namespace} is ${owner}'s too. Each Gatekeeper needs an ` +
+          "Artifacts namespace of its own, or their repos mix.");
+      }
+      namespaces.set(namespace, `gatekeepers.${slug}`);
     }
     if (vars === undefined) continue;
     if (!vars || typeof vars !== "object" || Array.isArray(vars)) {
@@ -586,6 +610,14 @@ export function validateGatekeepers(config: DeploymentConfig, catalog: Gatekeepe
           `gatekeepers.${slug}.vars.${key} is a secret, and this file is committed. Remove it, then ` +
           `set it with \`CLOUDFLARE_ACCOUNT_ID=${config.accountId} pnpm exec wrangler secret put ${key} --name ${entry.name}\`.`);
       }
+    }
+    if (offered.config.artifacts?.length && !entry.artifacts) {
+      throw new Error(
+        `Missing required deployment value: gatekeepers.${slug}.artifacts.namespace (an Artifacts namespace ` +
+        "of its own, which the deploy creates).");
+    }
+    if (entry.artifacts && !offered.config.artifacts?.length) {
+      throw new Error(`gatekeepers.${slug}.artifacts: ${offered.packageDir} declares no Artifacts binding. Remove it.`);
     }
     for (const input of offered.vars) {
       if (entry.vars?.[input.name] === undefined) {
@@ -963,6 +995,10 @@ export function generateConfigs(
     if (generated.services) {
       generated.services = generated.services.map((service) => service.service === PDF_RENDERER_SERVICE
         ? { ...service, service: pdfRendererName(config) } : service);
+    }
+    // Bound to the namespace deployment.jsonc names; the binding's name is the package's own.
+    if (generated.artifacts) {
+      generated.artifacts = generated.artifacts.map(({ binding }) => ({ binding, namespace: entry.artifacts!.namespace }));
     }
     generated.vars = {
       ...generated.vars,

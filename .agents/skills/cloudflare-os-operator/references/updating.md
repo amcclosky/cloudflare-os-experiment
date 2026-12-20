@@ -46,7 +46,7 @@ A dependency's new major can need code changes as well as a version bump, such a
 - Vars a Worker reads that no base config declares, in `env.d.ts` or as `env.X ?? <default>` in its code. Upstream's deploy service sets these itself, so `generateConfigs()` has to as well, and nothing fails without them: Web Search's `CF_AI_GATEWAY` silently falls back to `default`.
 - New bindings.
 - Routes that need adding to lists the starter overrides, such as `assets.run_worker_first`.
-- Optional Gatekeepers' configs are upstream's plus the common block, their `vars` and `BASE_URL`; a var upstream's deploy service starts setting for them goes in `generateConfigs()`, and a new `var` input fails `check` until `gatekeepers.<slug>.vars` sets it (`init` does not ask).
+- Optional Gatekeepers' configs are upstream's plus the common block, their `vars`, `BASE_URL` and the namespace `gatekeepers.<slug>.artifacts` names for an Artifacts binding; a var upstream's deploy service starts setting for them goes in `generateConfigs()`, and a new `var` input fails `check` until `gatekeepers.<slug>.vars` sets it (`init` does not ask).
 - A change in how upstream produces its configs.
 
 `pnpm cf-os check` generates and validates the configs, so it is the test for this section.

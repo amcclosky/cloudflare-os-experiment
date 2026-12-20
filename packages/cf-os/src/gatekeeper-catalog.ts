@@ -26,7 +26,9 @@ function unsupported(config: ProdWranglerConfig): string | undefined {
   if (config.services?.some((service) => service.service !== PDF_RENDERER_SERVICE)) {
     return "it declares service bindings to other Workers";
   }
-  if (config.artifacts) return "it declares an Artifacts binding";
+  // An Artifacts binding is let through: `gatekeepers.<slug>.artifacts.namespace` names the
+  // namespace it is bound to. One per Gatekeeper, since there is one namespace to name.
+  if ((config.artifacts?.length ?? 0) > 1) return "it declares more than one Artifacts binding";
   return undefined;
 }
 
@@ -94,9 +96,12 @@ function scan(
       }
       // With no modules, what upstream's release would say about it: installable, preinstall,
       // singleton and its inputs. It throws on a config key or input upstream has not decided about.
+      // Without its Artifacts binding, which upstream's release refuses outside the Context
+      // Gatekeeper because the hosted deploy has no namespace to give it; deployment.jsonc does.
+      const { artifacts: _artifacts, ...releaseConfig } = pkg.config;
       const entry = lib.buildWorkerEntry({
         pkgName: pkg.name,
-        config: pkg.config,
+        config: releaseConfig,
         mainModule: pkg.config.main ?? "",
         modules: [],
         deployInputs: lib.readDeployInputs(pkg.dir),
