@@ -168,7 +168,8 @@ export type FastmailPdfText = {
  * What to search for. Every field given must match. Text fields match words, case-insensitively,
  * as Fastmail's own search box does. There is no way to say "either of these": run two searches.
  *
- * Messages in Junk and Trash are left out unless `folderId` names one of those folders.
+ * Messages in Junk and Trash are left out unless `folderId` names one of those folders. On a
+ * search connection, its own search decides that instead.
  */
 export type FastmailSearch = {
   /** Words anywhere in the message: its addresses, subject, body and attachment names. */
@@ -192,8 +193,9 @@ export type FastmailSearch = {
   before?: string;
   /**
    * Only messages in this folder, by {@link FastmailFolder.id}. On a whole-mailbox connection,
-   * omit it to search every folder but Junk and Trash. A folder connection always searches its
-   * own folder, and any other folder ID finds nothing.
+   * omit it to search every folder but Junk and Trash; on a search connection, to search all
+   * that the connection's search finds. A folder connection always searches its own folder, and
+   * any other folder ID finds nothing.
    */
   folderId?: string;
   hasAttachment?: boolean;
@@ -366,10 +368,14 @@ export type FastmailDraftAttachmentEntry = {
 // -- Capabilities -----------------------------------------------------------------------------
 
 /**
- * The messages a connection can see, and changes to them: the whole mailbox, or one folder of it.
+ * The messages a connection can see, and changes to them: the whole mailbox, one folder of it, or
+ * the messages a Fastmail search finds.
  *
  * A folder connection sees only messages currently in that folder, not in the folders inside it.
- * Its listings and searches stay in it, and opening a message or conversation shows only the
+ * A search connection sees only messages its search finds now, in any folder, but Junk and Trash
+ * only when the search names them. A change that takes a message out of the search, such as
+ * marking it read on a search for unread mail, also takes it out of the connection. On both,
+ * listings and searches stay inside, and opening a message or conversation shows only the
  * messages in it.
  *
  * Every change shows at once in what you read: in listings, opened messages and conversations,
@@ -390,13 +396,15 @@ export interface FastmailScopedSession {
   listSendAsAddresses(): Promise<FastmailSendAsAddress[]>;
 
   /**
-   * List conversations, newest first: those in the Inbox for a whole-mailbox connection, or in
-   * the folder for a folder connection. Use {@link searchThreads} to reach other folders.
+   * List conversations, newest first: those in the Inbox for a whole-mailbox connection, in the
+   * folder for a folder connection, or those the search finds for a search connection. Use
+   * {@link searchThreads} to search within them, or to reach other folders.
    */
   listThreads(): Promise<Cursor<FastmailThreadEntry>>;
 
   /**
-   * Search conversations, newest first. A conversation matches when any message in it does.
+   * Search conversations, newest first. A conversation matches when any message in it does. On a
+   * search connection, only messages the connection's own search finds can match.
    *
    * A search for words (`text`, `from`, `to`, `cc`, `subject` or `body`) finds a message you just
    * moved into a folder, or marked, only once Fastmail has the change; open it with
@@ -405,8 +413,9 @@ export interface FastmailScopedSession {
   searchThreads(search: FastmailSearch): Promise<Cursor<FastmailThreadEntry>>;
 
   /**
-   * List messages, newest first: those in the Inbox for a whole-mailbox connection, or in the
-   * folder for a folder connection. Use {@link searchEmails} to reach other folders.
+   * List messages, newest first: those in the Inbox for a whole-mailbox connection, in the folder
+   * for a folder connection, or those the search finds for a search connection. Use
+   * {@link searchEmails} to search within them, or to reach other folders.
    */
   listEmails(): Promise<Cursor<FastmailEmailEntry>>;
 
@@ -424,7 +433,7 @@ export interface FastmailScopedSession {
 
   /**
    * List drafts, newest first. A whole-mailbox connection lists every draft in the mailbox; a
-   * folder connection lists only drafts started through it from a message in its folder.
+   * folder or search connection lists only drafts started through it from a message it can see.
    */
   listDrafts(): Promise<Cursor<FastmailDraftEntry>>;
 
@@ -433,12 +442,14 @@ export interface FastmailScopedSession {
 
   /**
    * Have `hook.receiveEmail()` called with each new message that arrives where {@link listEmails}
-   * lists: in the Inbox for a whole-mailbox connection, or in the folder for a folder connection,
-   * including mail a Fastmail rule files there as it arrives. Mail moved there later is not
-   * delivered, nor are drafts, the mailbox's own sent mail, or mail in Junk or Trash. A message
-   * usually arrives within a minute or two of reaching the mailbox. The hook starts disabled, and
-   * nothing is delivered until the user enables it; mail that arrived before then is not
-   * delivered. Every call creates a distinct hook, so subscribe once for each mailbox or
+   * lists: in the Inbox for a whole-mailbox connection, in the folder for a folder connection,
+   * including mail a Fastmail rule files there as it arrives, or anywhere for a search connection
+   * when its search finds the message as it arrives. Mail moved there, or changed to match the
+   * search, later is not delivered, nor are drafts, the mailbox's own sent mail, or mail in Junk
+   * or Trash. A message usually arrives within a minute or two of reaching the mailbox; on a
+   * search connection, one found by its words can take up to ten minutes more. The hook starts
+   * disabled, and nothing is delivered until the user enables it; mail that arrived before then is
+   * not delivered. Every call creates a distinct hook, so subscribe once for each mailbox or
    * conversation to watch.
    *
    * `hook` must be a persistent stub that restores through a Gadget's `[restore]()` method: inside
@@ -537,20 +548,21 @@ export interface FastmailThread {
 
   /**
    * Move the conversation's messages into one folder, by {@link FastmailFolder.id}, out of every
-   * other. Use {@link archive} or {@link trash} for those folders. Throws on a folder connection.
+   * other. Use {@link archive} or {@link trash} for those folders. Throws on a folder or search
+   * connection.
    */
   moveToFolder(folderId: string, lastEmailId?: string): Promise<void>;
 
   /**
    * Put the conversation's messages in one more folder, keeping the folders they are in. Fastmail
    * shows such a message in each of its folders, or as a label when the account uses labels.
-   * Throws on a folder connection.
+   * Throws on a folder or search connection.
    */
   addToFolder(folderId: string, lastEmailId?: string): Promise<void>;
 
   /**
    * Take the conversation's messages out of one folder. Throws for a message the folder is the
-   * only folder of: move it instead. Throws on a folder connection.
+   * only folder of: move it instead. Throws on a folder or search connection.
    */
   removeFromFolder(folderId: string, lastEmailId?: string): Promise<void>;
 
@@ -564,7 +576,7 @@ export interface FastmailThread {
   /**
    * As {@link FastmailScopedSession.subscribeNewEmails}, for new messages in this conversation,
    * whether or not they arrive in the Inbox; on a folder connection, only those arriving in its
-   * folder.
+   * folder, and on a search connection, only those its search finds.
    */
   subscribeNewEmails(hook: RpcStub<FastmailEmailHook>): Promise<void>;
 }
@@ -602,13 +614,13 @@ export interface FastmailEmail {
 
   unflag(): Promise<void>;
 
-  /** As {@link FastmailThread.moveToFolder}, for this message. Throws on a folder connection. */
+  /** As {@link FastmailThread.moveToFolder}, for this message. Throws on a folder or search connection. */
   moveToFolder(folderId: string): Promise<void>;
 
-  /** As {@link FastmailThread.addToFolder}, for this message. Throws on a folder connection. */
+  /** As {@link FastmailThread.addToFolder}, for this message. Throws on a folder or search connection. */
   addToFolder(folderId: string): Promise<void>;
 
-  /** As {@link FastmailThread.removeFromFolder}, for this message. Throws on a folder connection. */
+  /** As {@link FastmailThread.removeFromFolder}, for this message. Throws on a folder or search connection. */
   removeFromFolder(folderId: string): Promise<void>;
 
   /**

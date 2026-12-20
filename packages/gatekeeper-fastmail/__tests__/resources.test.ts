@@ -56,12 +56,11 @@ describe("mailbox URLs", () => {
     }
   });
 
-  it("refuses links to a message, the composer or a search", () => {
+  it("refuses links to a message or the composer", () => {
     for (const url of [
       "https://app.fastmail.com/mail/Inbox/T1a2b3c4d5e.M6f7a8b9c0d?u=abc123",
       "https://app.fastmail.com/mail/Receipts/T1a2b.M3c4d/",
       "https://app.fastmail.com/mail/Inbox/compose/",
-      "https://app.fastmail.com/mail/search:msgid:abc/",
     ]) {
       expect(() => parseMailboxUrl(url), url).toThrow(/message or a page/);
     }
@@ -77,6 +76,43 @@ describe("mailbox URLs", () => {
     // The Inbox is bindable as a parent of another folder.
     expect(parseMailboxUrl(mailboxUrl({ folderPath: ["Inbox", "Later"] })))
       .toEqual({ folderPath: ["Inbox", "Later"] });
+  });
+});
+
+describe("search URLs", () => {
+  it("read Fastmail's own search address, a space written as +", () => {
+    expect(parseMailboxUrl("https://app.fastmail.com/mail/search:from%3Aalice+is%3Aunread/?u=abc123"))
+      .toEqual({ folderPath: null, search: "from:alice is:unread" });
+    // A slash in an in: may come unencoded, and a + the search means is %2B.
+    // As amcclosky's address bar showed them.
+    expect(parseMailboxUrl("https://app.fastmail.com/mail/search:test+after%3A-30d+is%3Aunread/?u=e0f940e3"))
+      .toEqual({ folderPath: null, search: "test after:-30d is:unread" });
+    expect(parseMailboxUrl("https://app.fastmail.com/mail/search:coach/?u=e0f940e3"))
+      .toEqual({ folderPath: null, search: "coach" });
+    // Made while a folder is open, a search is that folder's alone.
+    expect(parseMailboxUrl("https://app.fastmail.com/mail/Outliers_Inbox/search:coach/?u=e0f940e3"))
+      .toEqual({ folderPath: null, search: "in:Outliers_Inbox coach" });
+    expect(parseMailboxUrl("https://app.fastmail.com/mail/Lists/Hiking%20Club/search:from%3Ashop+OR+boots/"))
+      .toEqual({ folderPath: null, search: "in:\"Lists/Hiking Club\" from:shop OR boots" });
+    expect(parseMailboxUrl("https://app.fastmail.com/mail/search:in:Lists/Hiking+subject:c%2B%2B/"))
+      .toEqual({ folderPath: null, search: "in:Lists/Hiking subject:c++" });
+  });
+
+  it("round-trip, and match the mailbox type's pattern", () => {
+    for (const search of ["from:alice is:unread", "subject:\"c++ & more\" OR in:Lists/Hiking/*", "100% café"]) {
+      const url = mailboxUrl({ folderPath: null, search });
+      expect(matchesResourceUrlPattern(MAILBOX_RESOURCE.urlPattern, url), url).toBe(true);
+      expect(parseMailboxUrl(url)).toEqual({ folderPath: null, search });
+    }
+    expect(mailboxUrl({ folderPath: null, search: "from:alice is:unread" }))
+      .toBe("https://app.fastmail.com/mail/search:from%3Aalice+is%3Aunread/");
+  });
+
+  it("refuse a search that can't run, saying why", () => {
+    expect(() => parseMailboxUrl("https://app.fastmail.com/mail/search:msgid:abc/")).toThrow(/msgid:/);
+    expect(() => parseMailboxUrl("https://app.fastmail.com/mail/search:/")).toThrow(/empty/);
+    expect(() => parseMailboxUrl("https://app.fastmail.com/mail/search:%E0%A4%A/")).toThrow(/encoded/);
+    expect(() => mailboxUrl({ folderPath: ["Receipts"], search: "from:shop" })).toThrow(/within a folder/);
   });
 });
 

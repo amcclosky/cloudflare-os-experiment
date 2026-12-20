@@ -46,8 +46,8 @@ async function alice() {
   return { fake, store, id: await connected(fake, ALICE) };
 }
 
-function binding(userObjectId: string, folderPath: string[] | null = null) {
-  const props = { userObjectId, folderPath };
+function binding(userObjectId: string, folderPath: string[] | null = null, search?: string) {
+  const props = { userObjectId, folderPath, ...search === undefined ? {} : { search } };
   const name = crypto.randomUUID();
   return {
     name,
@@ -202,6 +202,66 @@ describe("polling", () => {
     fake.arrive(ALICE, mail("found", ["mb-inbox"]));
     await tick(id);
     expect(await inbox.received()).toEqual(["found"]);
+  });
+});
+
+describe("a search connection's hook", () => {
+  /** Makes every recheck the driver holds due, and runs its alarm, as minutes passing do. */
+  async function recheckNow(userObjectId: string): Promise<void> {
+    await runInDurableObject(driver(userObjectId), async (_instance: unknown, state: DurableObjectState) => {
+      for (const [key, value] of state.storage.kv.list<{ due: number }>({ prefix: "recheck:" })) {
+        state.storage.kv.put(key, { ...value, due: 0 });
+      }
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(driver(userObjectId));
+  }
+
+  it("delivers new mail its search finds in any folder, asking again while Fastmail's index lacks it", async () => {
+    const { fake, id } = await alice();
+    const fromBob = binding(id, null, "from:bob");
+    await fromBob.subscribe();
+    expect((await fromBob.bound())[0]!.description).toBe(
+      "Call this hook with each new message arriving that the Fastmail search \"from:bob\" finds, letting it read " +
+      "that message and reply to or change it.");
+    await fromBob.enable();
+
+    fake.arrive(ALICE, mail("filed", ["mb-projects"], { from: "bob@example.com" }));
+    fake.arrive(ALICE, mail("carol", ["mb-inbox"]));
+    fake.arrive(ALICE, mail("spam", ["mb-junk"], { from: "bob@example.com" }));
+    fake.arrive(ALICE, mail("late", ["mb-inbox"], { from: "bob@example.com" }));
+    fake.unindexed.add("late");
+    await tick(id);
+    expect(await fromBob.received()).toEqual(["filed"]);
+    expect(Object.keys(await driverStorage(id)).filter(key => key.startsWith("recheck:"))).toHaveLength(1);
+
+    // Still not indexed: asked again later, not dropped yet.
+    await recheckNow(id);
+    expect(await fromBob.received()).toEqual(["filed"]);
+    fake.unindexed.delete("late");
+    await recheckNow(id);
+    expect(await fromBob.received()).toEqual(["filed", "late"]);
+    // Only the matches started firings.
+    expect(await fromBob.firings()).toBe(2);
+    expect(Object.keys(await driverStorage(id)).filter(key => key.startsWith("recheck:"))).toEqual([]);
+  });
+
+  it("gives up on a message Fastmail's index never gets, after three more tries", async () => {
+    const { fake, id } = await alice();
+    const fromBob = binding(id, null, "from:bob");
+    await fromBob.subscribe();
+    await fromBob.enable();
+    fake.arrive(ALICE, mail("never", ["mb-inbox"], { from: "bob@example.com" }));
+    fake.unindexed.add("never");
+    await tick(id);
+    const rechecks = async () => Object.keys(await driverStorage(id)).filter(key => key.startsWith("recheck:"));
+    for (let i = 0; i < 2; i++) {
+      await recheckNow(id);
+      expect(await rechecks()).toHaveLength(1);
+    }
+    await recheckNow(id);
+    expect(await rechecks()).toEqual([]);
+    expect(await fromBob.firings()).toBe(0);
   });
 });
 

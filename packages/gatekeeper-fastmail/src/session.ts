@@ -32,6 +32,7 @@ import {
   type PdfConverter, type PdfOpener, type PdfRangeReader, type PdfRead,
 } from "./pdf.js";
 import { accountSubresourceId } from "./resources.js";
+import { checkWords, searchFilter, settle, type ResolvedSearch, type WordCheck } from "./search.js";
 import { OutgoingEmailImpl, compose, getDraft, listDrafts, outgoingInfo, pendingReplies, pendingSend } from "./outgoing.js";
 import type {
   Cursor, EmailAddress, EmailContent, FastmailAttachment, FastmailAttachmentEntry,
@@ -102,8 +103,10 @@ export type SessionOptions = {
   actions: ActionSession<Actions>;
   /** What the binding's actions are applied through: its folder IDs, outbox and files. */
   host: ActionHost;
-  /** The folder a folder connection is bound to, by ID; null for a whole-mailbox connection. */
+  /** The folder a folder connection is bound to, by ID; null for a whole-mailbox or search connection. */
   folderId(context: MailboxContext): Promise<string | null>;
+  /** A search connection's search, resolved now; null for any other connection. */
+  search(context: MailboxContext): Promise<ResolvedSearch | null>;
   /** What reads a PDF attachment's text; absent on a Worker without the Workers AI binding. */
   convertPdf?: PdfConverter;
   /** Binds a new-mail hook for the session's connection, or for one conversation of it. */
@@ -126,8 +129,10 @@ export class MailboxContext {
   readonly files: ActionFileStore;
   readonly convertPdf?: PdfConverter;
   readonly #folderId: () => Promise<string | null>;
+  readonly #searchOf: () => Promise<ResolvedSearch | null>;
   readonly #subscribe: SessionOptions["subscribe"];
   #folder?: Promise<string | null>;
+  #search?: Promise<ResolvedSearch | null>;
   #roles?: Promise<Map<string, string>>;
 
   constructor(options: SessionOptions) {
@@ -139,6 +144,7 @@ export class MailboxContext {
     this.files = options.host.files;
     this.convertPdf = options.convertPdf;
     this.#folderId = () => options.folderId(this);
+    this.#searchOf = () => options.search(this);
     this.#subscribe = options.subscribe;
   }
 
@@ -224,11 +230,31 @@ export class MailboxContext {
     await queue.authorizeObservation(observation);
   }
 
-  /** The bound folder's ID, or null for a whole mailbox. */
+  /** The bound folder's ID, or null for a whole mailbox or a search. */
   folderId(): Promise<string | null> {
     this.#folder ??= this.#folderId();
     this.#folder.catch(() => { this.#folder = undefined; });
     return this.#folder;
+  }
+
+  /** A search connection's search, resolved once per session; null for any other connection. */
+  search(): Promise<ResolvedSearch | null> {
+    this.#search ??= this.#searchOf();
+    this.#search.catch(() => { this.#search = undefined; });
+    return this.#search;
+  }
+
+  /** Whether the connection sees less than the whole mailbox: one folder, or what a search finds. */
+  async narrowed(): Promise<boolean> {
+    return await this.folderId() !== null || await this.search() !== null;
+  }
+
+  /**
+   * What drafts started through this connection are filed under: its folder, `search` for a
+   * search connection, or null for the whole mailbox, which sees every draft.
+   */
+  async draftScope(): Promise<string | null> {
+    return await this.folderId() ?? (await this.search() === null ? null : "search");
   }
 
   /** The mailbox's folders by role (`inbox`, `junk`, `trash`, …), read once per session. */
@@ -239,9 +265,83 @@ export class MailboxContext {
     return this.#roles;
   }
 
-  /** Whether the connection may see a message in `mailboxIds`. */
-  async canSee(email: Pick<JmapEmail, "mailboxIds">): Promise<boolean> {
-    return visibleIn(await this.folderId(), email);
+  /**
+   * Which of `emails`, as Fastmail has them, the connection sees once `pending` is folded into
+   * them: all on a whole mailbox, those in its folder on a folder connection, and those its search
+   * finds on a search connection. A search's word conditions are asked of Fastmail, for the
+   * messages nothing else settles, except those in `known`: messages Fastmail's query of the
+   * search just returned, which no pending change touches.
+   * @param emails Messages read with at least {@link MATCH_PROPERTIES}.
+   */
+  async visible(
+    emails: readonly JmapEmail[], pending: readonly PendingAction[] = this.pending(), known: ReadonlySet<string> = new Set(),
+  ): Promise<Map<string, boolean>> {
+    const folderId = await this.folderId();
+    const search = await this.search();
+    const touched = new Set(pendingEmailIds(pending));
+    const verdicts = new Map<string, boolean>();
+    const checks: WordCheck[] = [];
+    for (const email of emails) {
+      const folded = this.fold(email, pending);
+      if (search === null) {
+        verdicts.set(email.id, visibleIn(folderId, folded));
+      } else if (known.has(email.id) && !touched.has(email.id)) {
+        verdicts.set(email.id, true);
+      } else {
+        const settled = settle(search, folded);
+        if (typeof settled === "boolean") verdicts.set(email.id, settled);
+        else checks.push({ id: email.id, receivedAt: email.receivedAt, filter: settled });
+      }
+    }
+    if (checks.length > 0) {
+      const found = await checkWords(calls => this.request(calls), checks);
+      checks.forEach((check, index) => verdicts.set(check.id, found[index]));
+    }
+    return verdicts;
+  }
+
+  /** Whether the connection sees `email`, already folded with what is pending. */
+  async canSee(email: JmapEmail): Promise<boolean> {
+    return (await this.visible([email], [])).get(email.id) === true;
+  }
+}
+
+/** What {@link MailboxContext.visible} reads of a message to test it against a search. */
+export const MATCH_PROPERTIES = ["id", "receivedAt", "mailboxIds", "keywords", "size", "hasAttachment"];
+
+/**
+ * Which rows a cursor's connection sees, kept in step with what is pending: a row's answer is
+ * asked once, and again only when a pending change touches it, since nothing else can change it.
+ */
+class Verdicts {
+  readonly #context: MailboxContext;
+  readonly #seen = new Map<string, boolean>();
+  /** Messages Fastmail's query of the connection's search returned. */
+  readonly known = new Set<string>();
+  #pending: readonly PendingAction[];
+
+  constructor(context: MailboxContext, pending: readonly PendingAction[]) {
+    this.#context = context;
+    this.#pending = pending;
+  }
+
+  /** Asks about the messages of `emails` not yet asked about. */
+  async judge(emails: readonly JmapEmail[]): Promise<void> {
+    const fresh = emails.filter(email => !this.#seen.has(email.id));
+    if (fresh.length === 0) return;
+    for (const [id, seen] of await this.#context.visible(fresh, this.#pending, this.known)) this.#seen.set(id, seen);
+  }
+
+  /** Takes `pending` as what is pending now, asking again about the messages of `emails` it, or what it replaces, touches. */
+  async refresh(pending: readonly PendingAction[], emails: readonly JmapEmail[]): Promise<void> {
+    const touched = new Set([...pendingEmailIds(this.#pending), ...pendingEmailIds(pending)]);
+    this.#pending = pending;
+    for (const email of emails) if (touched.has(email.id)) this.#seen.delete(email.id);
+    await this.judge(emails);
+  }
+
+  sees(id: string): boolean {
+    return this.#seen.get(id) === true;
   }
 }
 
@@ -338,10 +438,14 @@ function utcDate(value: string, field: string): string {
  * message, so a message a pending change moves, or marks, can be judged as it will be.
  */
 type EmailQuery = {
-  /** The connection's bound folder, or null for the whole mailbox. */
+  /** The connection's bound folder, or null for the whole mailbox or a search. */
   folderId: string | null;
   filter: object;
-  /** Whether `email` meets every condition this side can test: all but word searches. */
+  /**
+   * Whether `email` meets every condition of the caller's search, and the Inbox for a whole
+   * mailbox's listing, that this side can test: all but word searches. What the connection sees
+   * at all is {@link MailboxContext.visible}'s to say.
+   */
   matches(email: JmapEmail): boolean;
   /** Whether `matches` tests every condition, so it can find messages Fastmail's query can't yet. */
   complete: boolean;
@@ -353,6 +457,7 @@ type EmailQuery = {
  */
 async function emailQuery(context: MailboxContext, search?: FastmailSearch): Promise<EmailQuery | null> {
   const folderId = await context.folderId();
+  const bound = await context.search();
   const conditions: object[] = [];
   const tests: ((email: JmapEmail) => boolean)[] = [];
   const inFolder = (id: string) => {
@@ -362,6 +467,10 @@ async function emailQuery(context: MailboxContext, search?: FastmailSearch): Pro
   if (folderId !== null) {
     if (search?.folderId !== undefined && search.folderId !== folderId) return null;
     inFolder(folderId);
+  } else if (bound !== null) {
+    // The connection's search decides whether Junk and Trash are in it.
+    conditions.push(searchFilter(bound));
+    if (search?.folderId !== undefined) inFolder(context.folders.resolve(search.folderId));
   } else if (search === undefined) {
     const inbox = (await context.roles()).get("inbox");
     if (inbox === undefined) throw new Error("This Fastmail account has no Inbox.");
@@ -449,11 +558,10 @@ async function joining(context: MailboxContext, query: EmailQuery, pending: read
   const results = await context.request(accountId => [
     ["Email/get", { accountId, ids: touched, properties: SUMMARY_PROPERTIES }, "e"],
   ]);
-  return (results.get("e") as GetResponse<JmapEmail>).list.filter(email => {
-    const folded = context.fold(email, pending);
-    return !(visibleIn(query.folderId, email) && query.matches(email))
-      && visibleIn(query.folderId, folded) && query.matches(folded);
-  });
+  const emails = (results.get("e") as GetResponse<JmapEmail>).list;
+  const [before, after] = await Promise.all([context.visible(emails, []), context.visible(emails, pending)]);
+  return emails.filter(email => !(before.get(email.id) && query.matches(email))
+    && after.get(email.id) && query.matches(context.fold(email, pending)));
 }
 
 /**
@@ -467,13 +575,15 @@ async function emailCursor(
   let pending = context.pending();
   // What Fastmail said of each row, folded again with what is pending as the row is served.
   const raw = new Map<string, JmapEmail>();
+  const verdicts = new Verdicts(context, pending);
   const entry = (email: JmapEmail): FastmailEmailEntry[] => {
     const folded = context.fold(email, pending);
-    if (query === null || !visibleIn(query.folderId, folded) || !query.matches(folded)) return [];
+    if (query === null || !verdicts.sees(email.id) || !query.matches(folded)) return [];
     return [{ info: emailInfo(query.folderId, folded), email: new EmailImpl(context, email.id) }];
   };
   const joined = query === null ? [] : await joining(context, query, pending);
   for (const email of joined) raw.set(email.id, email);
+  await verdicts.judge(joined);
   // The walk can outlive the call that made it, so it holds its own approval-queue stub.
   const walk = context.queue.dup();
   return new OffsetCursor<FastmailEmailEntry>({
@@ -491,7 +601,11 @@ async function emailCursor(
       const ids = (results.get("q") as { ids: string[] }).ids;
       const byId = new Map((results.get("e") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
       const emails = ids.flatMap(id => byId.get(id) ?? []);
-      for (const email of emails) raw.set(email.id, email);
+      for (const email of emails) {
+        raw.set(email.id, email);
+        verdicts.known.add(email.id);
+      }
+      await verdicts.judge(emails);
       return emails.map(email => ({
         info: emailInfo(query.folderId, email),
         email: new EmailImpl(context, email.id),
@@ -499,6 +613,7 @@ async function emailCursor(
     },
     refresh: async () => {
       pending = context.pending();
+      await verdicts.refresh(pending, [...raw.values()]);
     },
     overlay: row => entry(raw.get(row.info.id)!),
     inject: {
@@ -537,11 +652,12 @@ async function threadCursor(
 ): Promise<Cursor<FastmailThreadEntry>> {
   let pending = context.pending();
   const raw = new Map<string, RawThread>();
+  const verdicts = new Verdicts(context, pending);
   const entry = (threadId: string): FastmailThreadEntry[] => {
     const thread = raw.get(threadId)!;
     if (query === null) return [];
     const folded = thread.members.map(email => context.fold(email, pending));
-    const visible = folded.filter(email => visibleIn(query.folderId, email));
+    const visible = folded.filter(email => verdicts.sees(email.id));
     const matched = visible.find(email => email.id === thread.matchedId);
     // A word search's other matches are Fastmail's to find; a complete query can test them all.
     const keep = (matched !== undefined && query.matches(matched))
@@ -562,6 +678,7 @@ async function threadCursor(
   const joined = query === null ? [] : await joining(context, query, pending);
   const joinedThreads = await readThreads([...new Set(joined.map(email => email.threadId))]);
   for (const [threadId, members] of joinedThreads) raw.set(threadId, { members, matchedId: null });
+  await verdicts.judge([...joinedThreads.values()].flat());
   const walk = context.queue.dup();
   return new OffsetCursor<FastmailThreadEntry>({
     pageSize: THREAD_PAGE_SIZE,
@@ -584,6 +701,8 @@ async function threadCursor(
       const ids = (results.get("q") as { ids: string[] }).ids;
       const matched = new Map((results.get("m") as GetResponse<JmapEmail>).list.map(email => [email.id, email]));
       const members = membersOf(results);
+      for (const id of matched.keys()) verdicts.known.add(id);
+      await verdicts.judge([...matched.values(), ...[...members.values()].flat()]);
       const entries: FastmailThreadEntry[] = [];
       for (const id of ids) {
         const match = matched.get(id);
@@ -594,7 +713,7 @@ async function threadCursor(
           members: list.some(email => email.id === match.id) ? list : [...list, match],
           matchedId: match.id,
         });
-        const visible = list.filter(email => visibleIn(query.folderId, email));
+        const visible = list.filter(email => verdicts.sees(email.id));
         entries.push({
           info: threadInfo(match.threadId, visible.length > 0 ? visible : [match]),
           thread: new ThreadImpl(context, match.threadId),
@@ -604,6 +723,7 @@ async function threadCursor(
     },
     refresh: async () => {
       pending = context.pending();
+      await verdicts.refresh(pending, [...raw.values()].flatMap(thread => thread.members));
     },
     overlay: row => entry(row.info.id),
     inject: {
@@ -655,7 +775,7 @@ async function existingFolder(context: MailboxContext, folderId: string): Promis
 }
 
 function wholeMailboxOnly(method: string): Error {
-  return new Error(`${method} needs a connection to the whole Fastmail mailbox, not one folder.`);
+  return new Error(`${method} needs a connection to the whole Fastmail mailbox, not one folder or search.`);
 }
 
 /** What a message change does, given the messages it is to change, as the session sees them now. */
@@ -940,15 +1060,14 @@ export class ThreadImpl extends RpcTarget implements FastmailThread {
     const results = await this.#context.request(accountId => [
       ["Thread/get", { accountId, ids: [this.#id] }, "t"],
       ["Email/get", {
-        accountId, "#ids": ref("t", "Thread/get", "/list/*/emailIds"), properties,
+        accountId, "#ids": ref("t", "Thread/get", "/list/*/emailIds"),
+        properties: [...new Set([...properties, ...MATCH_PROPERTIES])],
       }, "e"],
     ]);
     const pending = this.#context.pending();
-    const visible: (JmapEmail & Record<string, unknown>)[] = [];
-    for (const email of membersOf(results).get(this.#id) ?? []) {
-      const folded = this.#context.fold(email, pending);
-      if (await this.#context.canSee(folded)) visible.push(folded);
-    }
+    const members = (membersOf(results).get(this.#id) ?? []) as (JmapEmail & Record<string, unknown>)[];
+    const seen = await this.#context.visible(members, pending);
+    const visible = members.filter(email => seen.get(email.id)).map(email => this.#context.fold(email, pending));
     if (visible.length === 0) throw new Error("This connection can't see that Fastmail conversation.");
     return visible;
   }
@@ -1051,7 +1170,7 @@ export class ThreadImpl extends RpcTarget implements FastmailThread {
   }
 
   async #file(method: string, operation: "move" | "add" | "remove", folderId: string, lastEmailId?: string) {
-    if (await this.#context.folderId() !== null) throw wholeMailboxOnly(method);
+    if (await this.#context.narrowed()) throw wholeMailboxOnly(method);
     await submitChange(this.#context, await this.#through(lastEmailId), { kind: "file", operation, folderId });
   }
 }
@@ -1060,9 +1179,9 @@ export class ThreadImpl extends RpcTarget implements FastmailThread {
 /**
  * Delivers message `emailId` to a new-mail hook's firing, if it is new mail the hook watches for
  * as the session sees it now: in the conversation `threadId`, where the connection can see it, or
- * else where the connection lists (its folder, or the Inbox). Drafts, sent mail, junk and trash
- * are never delivered, nor a message deleted since it arrived. Nothing is read for the hook, or
- * authorized, unless it is delivered.
+ * else where the connection lists (its folder, what its search finds, or the Inbox). Drafts, sent
+ * mail, junk and trash are never delivered, nor a message deleted since it arrived. Nothing is
+ * read for the hook, or authorized, unless it is delivered.
  */
 export async function deliverNewEmail(
   context: MailboxContext, threadId: string | undefined, emailId: string, hook: RpcStub<FastmailEmailHookTarget>,
@@ -1072,17 +1191,20 @@ export async function deliverNewEmail(
   ]);
   const found = (results.get("e") as GetResponse<JmapEmail>).list[0];
   if (found === undefined || found.id !== emailId) return;
-  const email = context.fold(found);
+  const pending = context.pending();
+  const email = context.fold(found, pending);
   if (email.keywords?.$draft === true) return;
   const roles = await context.roles();
   const undelivered = UNDELIVERED_ROLES.flatMap(role => roles.get(role) ?? []);
   if (undelivered.some(id => email.mailboxIds[id] === true)) return;
   const folderId = await context.folderId();
-  if (threadId !== undefined) {
-    if (email.threadId !== threadId || !visibleIn(folderId, email)) return;
+  const narrowed = await context.narrowed();
+  if (threadId !== undefined && email.threadId !== threadId) return;
+  if (threadId !== undefined || narrowed) {
+    if (!(await context.visible([found], pending)).get(emailId)) return;
   } else {
-    const watched = folderId ?? roles.get("inbox");
-    if (watched === undefined || email.mailboxIds[watched] !== true) return;
+    const inbox = roles.get("inbox");
+    if (inbox === undefined || email.mailboxIds[inbox] !== true) return;
   }
   const info = emailInfo(folderId, email);
   await context.observe({
@@ -1114,15 +1236,15 @@ export class EmailImpl extends RpcTarget implements FastmailEmail {
   async read(properties: string[], options: Record<string, unknown> = {}): Promise<JmapEmail & Record<string, unknown>> {
     const results = await this.#context.request(accountId => [
       ["Email/get", {
-        accountId, ids: [this.#id], properties: [...new Set([...properties, "mailboxIds"])], ...options,
+        accountId, ids: [this.#id], properties: [...new Set([...properties, ...MATCH_PROPERTIES])], ...options,
       }, "e"],
     ]);
     const found = (results.get("e") as GetResponse<JmapEmail & Record<string, unknown>>).list[0];
-    const email = found === undefined ? undefined : this.#context.fold(found);
-    if (email === undefined || !this.#sentHere && !await this.#context.canSee(email)) {
+    const pending = this.#context.pending();
+    if (found === undefined || !this.#sentHere && !(await this.#context.visible([found], pending)).get(found.id)) {
       throw new Error("This connection can't see that Fastmail message.");
     }
-    return email;
+    return this.#context.fold(found, pending);
   }
 
   async getMetadata(): Promise<FastmailEmailInfo> {
@@ -1197,8 +1319,9 @@ export class EmailImpl extends RpcTarget implements FastmailEmail {
   // A change reads the message to know what it changes; it returns nothing, so it observes nothing.
   async #change(change: MessageChange): Promise<void> {
     const email = await this.read(SUMMARY_PROPERTIES);
-    if (!await this.#context.canSee(email)) {
-      throw new Error("This folder connection can't change mail outside its folder.");
+    // `read` checked any message but one this connection sent, which opens from outside it.
+    if (this.#sentHere && !await this.#context.canSee(email)) {
+      throw new Error("This connection can't change mail outside its folder or search.");
     }
     await submitChange(this.#context, [email], change);
   }
@@ -1223,7 +1346,7 @@ export class EmailImpl extends RpcTarget implements FastmailEmail {
   }
 
   async #file(method: string, operation: "move" | "add" | "remove", folderId: string) {
-    if (await this.#context.folderId() !== null) throw wholeMailboxOnly(method);
+    if (await this.#context.narrowed()) throw wholeMailboxOnly(method);
     await this.#change({ kind: "file", operation, folderId });
   }
 

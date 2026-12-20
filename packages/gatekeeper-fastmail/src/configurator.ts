@@ -8,14 +8,17 @@ import { isCredentialsExpired } from "@gadgets/gatekeeper-kit/credentials";
 import { RECONNECT_MESSAGE } from "./account.js";
 import type { JmapConnection } from "./connection.js";
 import type {
-  FastmailConfiguratorFolder, FastmailConfiguratorRpc, FastmailConfiguratorStatus,
+  FastmailConfiguratorFolder, FastmailConfiguratorRpc, FastmailConfiguratorSearchCount, FastmailConfiguratorStatus,
 } from "./configurator/fastmail-configurator-types.js";
 import type {
   FastmailContactsConfiguratorRpc, FastmailContactsConfiguratorStatus,
 } from "./configurator/fastmail-contacts-configurator-types.js";
 import { findFolder, folderNames, readFolders, type Folder } from "./folders.js";
 import { CONTACTS_CAPABILITY } from "./jmap.js";
-import { CONTACTS_URL, mailboxUrl, parseMailboxUrl } from "./resources.js";
+import { CONTACTS_URL, mailboxUrl, parseMailboxUrl, searchInUrl } from "./resources.js";
+import {
+  SearchSyntaxError, findSearchFolder, folderOperands, parseSearch, resolveSearch, searchFilter,
+} from "./search.js";
 import { NO_CONTACTS_MESSAGE } from "./contacts-session.js";
 
 const MAILBOX_REF = "mailbox";
@@ -87,11 +90,13 @@ export class FastmailConfiguratorUI extends RpcTarget implements FastmailConfigu
 
   async locate(resourceUrl: string): Promise<string | null> {
     let folderPath: string[] | null;
+    let search: string | undefined;
     try {
-      ({ folderPath } = parseMailboxUrl(resourceUrl));
+      ({ folderPath, search } = parseMailboxUrl(resourceUrl));
     } catch {
       return null;
     }
+    if (search !== undefined) return null;
     if (folderPath === null) return MAILBOX_REF;
     const found = findFolder(await readFolders(this.#connection), folderPath);
     return "folder" in found ? folderRef(found.folder.id) : null;
@@ -107,6 +112,31 @@ export class FastmailConfiguratorUI extends RpcTarget implements FastmailConfigu
     const bound = bindFolder(folders, folder);
     if ("unbindable" in bound) throw new Error(bound.unbindable);
     return bound.url;
+  }
+
+  async searchIn(resourceUrl: string): Promise<string | null> {
+    return searchInUrl(resourceUrl);
+  }
+
+  /** Counted as the binding would run it, with its folders found as they would be now. */
+  async countSearch(query: string): Promise<FastmailConfiguratorSearchCount> {
+    try {
+      const node = parseSearch(query);
+      const folders = await readFolders(this.#connection);
+      const pins = Object.fromEntries(folderOperands(node).map(operand => [operand, findSearchFolder(folders, operand)]));
+      const filter = searchFilter(resolveSearch(node, pins, folders, Date.now()));
+      const results = await this.#connection.request(accountId => [
+        ["Email/query", { accountId, filter, calculateTotal: true, limit: 0 }, "q"],
+      ]);
+      return { count: (results.get("q") as { total?: number }).total ?? 0 };
+    } catch (error) {
+      if (error instanceof SearchSyntaxError) return { problem: error.message };
+      throw error;
+    }
+  }
+
+  async searchUrl(query: string): Promise<string> {
+    return mailboxUrl({ folderPath: null, search: query });
   }
 }
 

@@ -2,7 +2,8 @@
 
 A Fastmail mailbox and address book for agents and Gadgets, over JMAP: connecting with an API
 token, reading, archiving, trashing, marking, filing and folder management, drafts and sending,
-new-mail hooks, contacts and contact groups, observer checks and the folder picker all work. The
+new-mail hooks, search connections, contacts and contact groups, observer checks and the folder
+picker all work. The
 agent API is `src/types.d.ts`. `cf-os` deploys it as the optional Gatekeeper
 `fastmail` when `deployment.jsonc` selects it under `gatekeepers`, building it in this workspace
 (see `docs/customization.md#optional-gatekeepers`).
@@ -16,16 +17,20 @@ Two resource types, addressed by Fastmail web app URLs: `contacts`, the address 
 | --- | --- |
 | `https://app.fastmail.com/mail/` or `/mail/Inbox/` | The whole mailbox |
 | `https://app.fastmail.com/mail/<folder>/<subfolder>/` | One folder, named by path and resolved once to its stable ID |
+| `https://app.fastmail.com/mail/search:<query>/` | The mail a Fastmail search finds, in any folder (see [Search connections](#search-connections)) |
+| `https://app.fastmail.com/mail/<folder>/search:<query>/` | The same search within one folder, read as `in:<folder> <query>` |
 
 Fastmail's query string (`?u=...`) and any fragment are ignored. The top-level Inbox can't be bound
-on its own (in any case), since its URL stands for the whole mailbox, as Gmail's `#inbox` does. A
-link to an open message (`<threadId>.<emailId>`), the composer or a search is refused. Those shapes
-come from third-party Fastmail tools; whether every URL Fastmail shows, nested folders included,
-has this form is not yet checked against a real account.
+on its own (in any case), since its URL stands for the whole mailbox, as Gmail's `#inbox` does.
+Fastmail's address bar writes a space in a folder name as `_` (`Outliers_Inbox` for "Outliers
+Inbox") and in a search as `+`; a folder name matches as written first, then with each `_` read as a
+space. Both search forms are as amcclosky's address bar showed them. A link to an open message
+(`<threadId>.<emailId>`) or the composer is refused; those shapes come from third-party Fastmail
+tools.
 
-A whole-mailbox connection gets `FastmailMailboxSession`; a folder connection gets
-`FastmailScopedSession`, which has no folder listing and sees only the folder itself, not the
-folders inside it. Both follow Gmail's defaults: searches leave out Junk and Trash unless asked for
+A whole-mailbox connection gets `FastmailMailboxSession`; a folder or search connection gets
+`FastmailScopedSession`, which has no folder listing. A folder connection sees only the folder
+itself, not the folders inside it. Both follow Gmail's defaults: searches leave out Junk and Trash unless asked for
 by folder, and a date alone means midnight UTC. A folder is resolved from its path the first time
 a binding is used and kept by ID, so renaming or moving it in Fastmail keeps the binding on it.
 Every read is a live JMAP request; nothing is cached.
@@ -33,6 +38,38 @@ Every read is a live JMAP request; nothing is cached.
 Every JMAP URL the session names (`apiUrl`, `downloadUrl`, `uploadUrl`) must be HTTPS on a Fastmail host, since
 the token goes with each request. A token Fastmail refuses during a read is treated as dead: the
 Workshop is told once, and reads ask for a reconnect until one lands.
+
+### Search connections
+
+Gmail's `#search/<q>` binding. JMAP takes no search string (its `text` condition reads `from:alice`
+as two words) and Fastmail's JMAP refuses its own extra conditions, so `src/search.ts` parses
+Fastmail's search syntax into a tree of standard `Email/query` conditions:
+
+- **Understood:** words, `"phrases"` and `bus*` (passed through, so Fastmail stems and prefixes as
+  its search box does); `from:`, `to:` (To, Cc or Bcc, as Fastmail means it), `tonotcc:`, `cc:`,
+  `bcc:`, `with:`, `subject:`, `body:`; `in:` by role, path or unique name, `in:<path>/*` and
+  `in:*`; `is:` read, unread, flagged/pinned, answered/replied, draft and their opposites, and the
+  uppercase forms such as `UNSEEN`; `has:attachment`/`noattachment`; `before:`, `after:` and
+  `date:` with a day or `2d`, `1w`, `3m`, `1y` (a leading minus, `-30d`, means the same); the size operators; `keyword:`; `header:`; and
+  `AND`, `OR`, `NOT`, `+`, `-` and parentheses. `OR` binds closer than terms side by side.
+- **Refused, naming the operator:** `fromin:`, `toin:`, `deliveredto:`, `memo:`, `attached:`,
+  `filename:`, `filetype:`, `list:`, `msgid:`, `priority:`, `flag:`, `since:`, `has:memo`,
+  `has:userlabels`, `is:muted` and natural-language dates. A query is at most 4,096 bytes.
+- **Meaning:** Junk and Trash are left out unless an `in:` (not under `NOT`) names one, or `in:*`
+  every folder, as Fastmail's search box does. Dates fall on UTC days, and relative ones are
+  worked out at each read. Each folder an `in:` names is found the first time the binding is used
+  and kept by ID (`searchFolders` in the facet's storage), so a renamed folder stays in the search.
+- **What the connection sees** is decided message by message (`MailboxContext.visible`). A message's
+  content never changes in JMAP, only its folders and keywords, so folder, keyword, date, size and
+  attachment conditions are tested here, with pending changes folded in, and any word conditions
+  left are asked of Fastmail with the search narrowed to the second the message arrived. Up to 50
+  messages go in one request. Messages Fastmail's own query of the search returned, untouched by
+  anything pending, need no check. So pending changes move mail into and out of a search
+  connection exactly, word searches included.
+- **A conversation** shows only its messages the search finds, as Gmail's does. `folderIds` shows
+  every folder a message is in. Drafts a search connection lists are those started through it.
+- **Changes:** archive, trash, read and flag work; filing between folders throws, as on a folder
+  connection. A change that takes a message out of the search takes it out of the connection.
 
 ## Changing mail
 
@@ -58,9 +95,9 @@ rule 2: it mails people as the user.
 - **Fixed targets.** A change names its messages when it is submitted: a conversation's visible
   messages, up to `lastEmailId` when given, less those it would not change. One that changes
   nothing submits nothing.
-- **Folder connections stay inside their folder.** Archive and trash move mail out of the bound
-  folder; moving or adding mail anywhere else throws, and folder management is only on the
-  whole-mailbox session.
+- **Folder and search connections stay inside.** Archive and trash move mail out of the bound
+  folder (or the Inbox, on a search connection); moving or adding mail anywhere else throws, and
+  folder management is only on the whole-mailbox session.
 - **Created folders** get a provisional ID (`new-folder-<n>`, `ProvisionalIds`) that later actions
   depend on and every method resolves, so it keeps working once Fastmail has the folder. Applying a
   create looks for a folder it made on an earlier attempt first.
@@ -121,9 +158,16 @@ binds a `FastmailHookController` (`src/hooks.ts`) through the approval queue, an
 enables the hook, each new message reaches the gadget's `receiveEmail({ info, email })`.
 
 - **What counts as new:** a message created in the account after the hook was enabled, arriving
-  in the Inbox (whole mailbox), in the bound folder (folder connection), or in the conversation
-  (conversation hook), including mail a Fastmail rule files there on arrival. Mail moved there
-  later is not new. Drafts, sent mail, Junk and Trash are never delivered.
+  in the Inbox (whole mailbox), in the bound folder (folder connection), anywhere its search finds
+  it (search connection), or in the conversation (conversation hook), including mail a Fastmail
+  rule files there on arrival. Mail moved there, or changed to match the search, later is not new.
+  Drafts, sent mail, Junk and Trash are never delivered.
+- **Search hooks** carry the search and its pinned folders in their registration, so the driver
+  tests each new message itself before any firing starts. When only Fastmail can answer (word
+  conditions) and it doesn't find the message, the driver also asks whether a search for the
+  message's own sender finds it: if so the index has the message and the miss is final; if not,
+  the index may lag behind new mail, and the driver asks again after 30 seconds, 2 minutes and 10
+  minutes (`recheck:` rows), then gives up.
 - **One driver per connection**, `FastmailHookDriver`, named by the account Durable Object's ID,
   reads with that connection's token: `Email/changes` since its cursor, with each created
   message's folders and keywords, in one request. It queues a message only for hooks that watch
@@ -209,8 +253,11 @@ A contacts connection has nothing to choose: its configurator
 (`src/configurator/fastmail-contacts-configurator-ui.tsx`) shows how many contacts and groups the
 account has, or why the token can't reach them, and binds the address book.
 
-The configurator (`src/configurator/fastmail-configurator-ui.tsx`) is a folder picker: all mail at
-the top, then the folder tree, with Fastmail's own folders first and a search over folder names. The
+The configurator (`src/configurator/fastmail-configurator-ui.tsx`) offers the mailbox or a folder,
+or a search. A search is typed as in Fastmail's search box; once typing pauses, the frame shows how
+many messages Fastmail finds now, or why the search can't be connected, and a pre-filled search URL
+comes back as its query, even one that can't run, for the user to fix. The folder choice is a
+picker: all mail at the top, then the folder tree, with Fastmail's own folders first and a search over folder names. The
 frame gets the whole tree in one call and trades refs with the gatekeeper, which writes the
 resource URL a choice binds and reads a pre-filled URL back. A folder that can't be bound is shown
 with why: the top-level Inbox, whose URL stands for the whole mailbox; a name a URL can't hold; or

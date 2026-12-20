@@ -1,5 +1,5 @@
 import {
-  Field, h, HierarchyPicker, Notice, Section,
+  Field, h, HierarchyPicker, Notice, RadioCards, Section, TextInput,
   type ConfiguratorUIHierarchyAncestor as Ancestor, type ConfiguratorUIHierarchyItem as Item,
   type ConfiguratorUIHierarchyPage as Page, type ConfiguratorUIHierarchyRequest as PickerRequest,
   type ConfiguratorUIRenderContext, type ConfiguratorUISpec,
@@ -8,6 +8,7 @@ import type { RpcStub } from "capnweb";
 import type {
   FastmailConfiguratorFolder as Folder,
   FastmailConfiguratorRpc,
+  FastmailConfiguratorSearchCount as SearchCount,
   FastmailConfiguratorStatus as Status,
   FastmailConfiguratorValues as Values,
 } from "./fastmail-configurator-types";
@@ -29,6 +30,11 @@ const FIELD_LABEL = "What to connect";
 const SEARCH_PLACEHOLDER = "Search folder names";
 const ROOT_SUBTITLE = "Every folder, including ones added later";
 const FOLDER_CHOICE = "The mail in this folder, not in the folders inside it";
+
+const SEARCH = "search";
+const SEARCH_PLACEHOLDER_QUERY = "from:accountant.example.com has:attachment";
+/** How long typing must pause before the search is counted. */
+const COUNT_DELAY_MS = 400;
 
 const errorMessage = (error: unknown, fallback: string) =>
   error instanceof Error && error.message ? error.message : fallback;
@@ -60,6 +66,50 @@ function loadStatus(ui: Rpc): Promise<Status> {
 
 /** Whether the Workshop takes a mailbox. An older Workshop does not say, and takes any. */
 const accepts = (accepted: readonly string[] | undefined) => accepted === undefined || accepted.includes(MAILBOX_PATTERN);
+
+// -- what a search finds ------------------------------------------------------------------------
+
+/** The search last counted, and what counting it found once it has. */
+let counted: { query: string; result?: SearchCount | { failed: string } } | null = null;
+let countTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Counts `query` once typing pauses, unless it is the search last counted. */
+function countSoon(ui: Rpc, query: string): void {
+  if (counted?.query === query) return;
+  counted = { query };
+  if (countTimer !== undefined) clearTimeout(countTimer);
+  countTimer = setTimeout(() => {
+    ui.countSearch(query).then(
+      result => ({ ...result }) as SearchCount,
+      error => ({ failed: errorMessage(error, "Couldn't ask Fastmail what this search finds.") }),
+    ).then(result => {
+      if (counted?.query !== query) return;
+      counted = { query, result };
+      rerender();
+    });
+  }, COUNT_DELAY_MS);
+}
+
+function countNotice(query: string) {
+  if (counted?.query !== query || counted.result === undefined) return null;
+  const { result } = counted;
+  if ("problem" in result) return <Notice tone="error">{result.problem}</Notice>;
+  if ("failed" in result) return <Notice tone="error">{result.failed}</Notice>;
+  return <Notice>{result.count === 1 ? "Fastmail finds 1 message now." : `Fastmail finds ${result.count} messages now.`}</Notice>;
+}
+
+function searchField(context: Context) {
+  const query = context.values.query ?? "";
+  if (query.trim() !== "") countSoon(context.ui, query.trim());
+  return <Field label="Search" description="Write it as in Fastmail's search box. Junk and Trash are left out unless the search names them with in:.">
+    <TextInput
+      name="query"
+      value={context.values.query}
+      placeholder={SEARCH_PLACEHOLDER_QUERY}
+      onChange={next => context.setValues({ query: next })}
+    />
+  </Field>;
+}
 
 // -- icons --------------------------------------------------------------------------------------
 
@@ -184,10 +234,14 @@ const spec: ConfiguratorUISpec<Rpc, Values> = {
   initial: {},
 
   isReady({ values, acceptedResourceUrlPatterns }) {
-    return typeof values.ref === "string" && accepts(acceptedResourceUrlPatterns) && connection.state === "ready";
+    if (!accepts(acceptedResourceUrlPatterns) || connection.state !== "ready") return false;
+    if (values.mode === SEARCH) return typeof values.query === "string" && values.query.trim() !== "";
+    return typeof values.ref === "string";
   },
 
   async initialValuesFromResourceUrl({ resourceUrl, ui }) {
+    const query = await ui.searchIn(resourceUrl).catch(() => null);
+    if (query !== null) return { mode: SEARCH, query };
     let ref: string | null;
     try {
       ref = await ui.locate(resourceUrl);
@@ -200,6 +254,10 @@ const spec: ConfiguratorUISpec<Rpc, Values> = {
   },
 
   resourceUrl({ values, ui }) {
+    if (values.mode === SEARCH) {
+      if (!values.query?.trim()) throw new Error("Write the search to connect.");
+      return ui.searchUrl(values.query.trim());
+    }
     if (!values.ref) throw new Error("Choose what to connect.");
     return ui.resourceUrlFor(values.ref);
   },
@@ -209,11 +267,24 @@ const spec: ConfiguratorUISpec<Rpc, Values> = {
     loadStatus(context.ui).catch(() => {});
     const refused = failure(context);
     if (refused) return <Section>{refused}</Section>;
+    const searching = context.values.mode === SEARCH;
     return <Section>
-      {missing !== null && !context.values.ref
+      <Field label="Connect">
+        <RadioCards
+          value={searching ? SEARCH : "folder"}
+          options={[
+            { value: "folder", title: "The mailbox or a folder", description: "All mail, or the mail in one folder." },
+            { value: SEARCH, title: "A search", description: "The mail a Fastmail search finds, in any folder." },
+          ]}
+          onChange={mode => context.setValues({ mode })}
+        />
+      </Field>
+      {searching ? searchField(context) : null}
+      {searching ? countNotice((context.values.query ?? "").trim()) : null}
+      {!searching && missing !== null && !context.values.ref
         ? <Notice>{`This Fastmail account has no folder at ${missing}. Choose what to connect.`}</Notice>
         : null}
-      {connection.state === "ready" ? picker(context, connection.username) : picker(context, "Fastmail", true)}
+      {searching ? null : connection.state === "ready" ? picker(context, connection.username) : picker(context, "Fastmail", true)}
     </Section>;
   },
 };

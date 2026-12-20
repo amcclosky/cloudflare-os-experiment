@@ -22,6 +22,9 @@ import { getBaseUrl } from "./connect.js";
 import { JmapConnection } from "./connection.js";
 import { UNDELIVERED_ROLES } from "./folders.js";
 import { JmapError, type JmapCall } from "./jmap.js";
+import {
+  checkWords, parseSearch, resolveSearch, settle, type SearchFolder, type WordCheck,
+} from "./search.js";
 import type { FastmailEmailEntry } from "./types.js";
 import { MAX_PUSH_BYTES, decryptPush, generatePushKeys, type PushKeys } from "./webpush.js";
 
@@ -32,6 +35,11 @@ const HOUR_MS = 60 * MINUTE_MS;
 const POLL_INTERVAL_MS = MINUTE_MS;
 /** How often new mail is looked for while pushes arrive: only what a lost push missed. */
 const PUSHED_POLL_INTERVAL_MS = HOUR_MS;
+/**
+ * When a search hook asks Fastmail again about a new message its words didn't match, after it
+ * was first asked: Fastmail's search index may not have new mail yet.
+ */
+const RECHECK_AFTER_MS = [30_000, 2 * MINUTE_MS, 10 * MINUTE_MS];
 /** A push subscription Fastmail hasn't verified in this long is made again. */
 const PUSH_VERIFY_TIMEOUT_MS = HOUR_MS;
 /** Changes one poll reads; a poll that leaves more polls again at once. */
@@ -67,6 +75,11 @@ export type HookRegistration = {
   folderId: string | null;
   /** The conversation new mail must belong to, for a conversation hook. */
   threadId?: string;
+  /**
+   * A search connection's search, which new mail must match: as the binding's props hold it, with
+   * the folder each of its `in:` names was found to be.
+   */
+  search?: { query: string; folders: Record<string, string> };
 };
 
 /** Everything a hook needs once enabled, captured when the facet binds it. */
@@ -129,7 +142,16 @@ export type CreatedEmail = {
   threadId: string;
   mailboxIds: Record<string, boolean>;
   keywords?: Record<string, boolean>;
+  receivedAt: string;
+  size: number;
+  hasAttachment?: boolean;
+  from?: { email?: string | null }[] | null;
 };
+
+const CREATED_PROPERTIES = ["id", "threadId", "mailboxIds", "keywords", "receivedAt", "size", "hasAttachment", "from"];
+
+/** A new message a search hook asks Fastmail about again, and when. */
+type Recheck = { due: number; attempt: number };
 
 /** The stubs stored for one enabled hook. */
 type Capabilities = {
@@ -159,11 +181,13 @@ type PushRecord = {
 
 const REGISTRATIONS = "reg:";
 const CAPABILITIES = "caps:";
+const RECHECKS = "recheck:";
 
 /**
  * One per connection, named by its account Durable Object's ID. Storage: `reg:`/`caps:` per hook,
- * the delivery queue's rows (each message is a Fastmail message ID), `userObjectId`, `cursor` (the
- * `Email` state read through), `pollAt` (when to read next), and `push` (a `PushRecord`).
+ * the delivery queue's rows (each message is a Fastmail message ID), `recheck:<hook>:<message>`
+ * (a `Recheck`), `userObjectId`, `cursor` (the `Email` state read through), `pollAt` (when to
+ * read next), and `push` (a `PushRecord`).
  *
  * Every `await` here opens the input gate, so a write after one re-reads what it depends on.
  */
@@ -207,6 +231,7 @@ export class FastmailHookDriver extends DurableObject<Cloudflare.Env> {
     disposeStubs(kv.get<object>(CAPABILITIES + key));
     kv.delete(CAPABILITIES + key);
     kv.delete(REGISTRATIONS + key);
+    for (const [recheck] of kv.list({ prefix: `${RECHECKS}${key}:` })) kv.delete(recheck);
     this.#queue.cancel(key);
     if (this.#registrations().length === 0) {
       kv.delete("cursor");
@@ -302,6 +327,11 @@ export class FastmailHookDriver extends DurableObject<Cloudflare.Env> {
       // A push during the poll set its own time, which must stand.
       if (kv.get("pollAt") === startedPollAt && this.#registrations().length > 0) kv.put("pollAt", next);
     }
+    try {
+      await this.#recheck(userObjectId);
+    } catch (error) {
+      console.warn({ event: "fastmail.hooks.recheck.failed", message: String(error) });
+    }
     // After the poll, so what it just queued is delivered in this same run.
     await (this.#running ??= this.#queue.run(Date.now(), (key, emailId) => this.#deliver(key, emailId))
       .finally(() => { this.#running = undefined; }));
@@ -331,9 +361,9 @@ export class FastmailHookDriver extends DurableObject<Cloudflare.Env> {
           ["Email/changes", { accountId, sinceState: cursor, maxChanges: MAX_CHANGES }, "c"],
           ["Email/get", {
             accountId, "#ids": { resultOf: "c", name: "Email/changes", path: "/created" },
-            properties: ["id", "threadId", "mailboxIds", "keywords"],
+            properties: CREATED_PROPERTIES,
           }, "e"],
-          ["Mailbox/get", { accountId, ids: null, properties: ["id", "role"] }, "m"],
+          ["Mailbox/get", { accountId, ids: null, properties: ["id", "name", "parentId", "role"] }, "m"],
           // Fastmail sets no expiry, but a user can delete a subscription; it is made again if so.
           ...checkPush === undefined ? [] : [["PushSubscription/get", { ids: [checkPush], properties: ["id"] }, "p"] satisfies JmapCall],
         ]);
@@ -346,21 +376,76 @@ export class FastmailHookDriver extends DurableObject<Cloudflare.Env> {
       }
       const changes = results.get("c") as { newState: string; hasMoreChanges?: boolean };
       const created = (results.get("e") as { list: CreatedEmail[] }).list;
-      const roles = new Map((results.get("m") as { list: { id: string; role?: string | null }[] }).list
-        .flatMap(folder => folder.role ? [[folder.id, folder.role] as const] : []));
-      const now = Date.now();
-      const registrations = this.#registrations();
+      const folders = mailboxFolders(results.get("m")!);
+      const roles = new Map(folders.flatMap(folder => folder.role ? [[folder.id, folder.role] as const] : []));
+      const candidates: [string, HookRegistration, CreatedEmail][] = [];
       for (const email of created) {
-        for (const [key, registration] of registrations) {
-          if (watches(registration, email, roles)) this.#queue.enqueue(key, email.id, email.id, now);
+        for (const [key, registration] of this.#registrations()) {
+          if (watches(registration, email, roles)) candidates.push([key, registration, email]);
         }
       }
+      // Asked before the cursor moves on, so a failure reads these messages again.
+      const outcomes = await searchOutcomes(connection, folders, candidates);
+      const now = Date.now();
+      outcomes.forEach((outcome, index) => {
+        const [key, , email] = candidates[index];
+        // A hook disabled while Fastmail was asked gets nothing.
+        if (outcome === "no" || kv.get(REGISTRATIONS + key) === undefined) return;
+        if (outcome === "yes") this.#queue.enqueue(key, email.id, email.id, now);
+        else kv.put<Recheck>(`${RECHECKS}${key}:${email.id}`, { due: now + RECHECK_AFTER_MS[0], attempt: 0 });
+      });
       kv.put("cursor", changes.newState);
       const gone = (results.get("p") as { notFound?: string[] } | undefined)?.notFound ?? [];
       if (checkPush !== undefined && gone.includes(checkPush) && kv.get<PushRecord>("push")?.id === checkPush) {
         kv.delete("push");
       }
       return changes.hasMoreChanges === true;
+    });
+  }
+
+  /**
+   * Asks Fastmail again, for each new message a search hook's words didn't match whose time has
+   * come, whether they match now: queued for the hook if so, asked again later or dropped if not.
+   */
+  async #recheck(userObjectId: string): Promise<void> {
+    const kv = this.ctx.storage.kv;
+    const now = Date.now();
+    const due = Array.from(kv.list<Recheck>({ prefix: RECHECKS }), ([name, recheck]) => {
+      const [key, emailId] = name.slice(RECHECKS.length).split(":");
+      return { name, key: key!, emailId: emailId!, recheck };
+    }).filter(each => each.recheck.due <= now);
+    if (due.length === 0) return;
+    const results = await this.#connection(userObjectId).request(accountId => [
+      ["Email/get", { accountId, ids: [...new Set(due.map(each => each.emailId))], properties: CREATED_PROPERTIES }, "e"],
+      ["Mailbox/get", { accountId, ids: null, properties: ["id", "name", "parentId", "role"] }, "m"],
+    ]);
+    const emails = new Map((results.get("e") as { list: CreatedEmail[] }).list.map(email => [email.id, email]));
+    const candidates: [string, HookRegistration, CreatedEmail][] = [];
+    const names: string[] = [];
+    for (const { name, key, emailId } of due) {
+      const registration = kv.get<HookRegistration>(REGISTRATIONS + key);
+      const email = emails.get(emailId);
+      // A message deleted since, or a hook disabled since, ends its rechecks.
+      if (registration === undefined || email === undefined) {
+        kv.delete(name);
+        continue;
+      }
+      candidates.push([key, registration, email]);
+      names.push(name);
+    }
+    const outcomes = await searchOutcomes(this.#connection(userObjectId), mailboxFolders(results.get("m")!), candidates);
+    outcomes.forEach((outcome, index) => {
+      const [key, , email] = candidates[index];
+      const name = names[index];
+      const recheck = kv.get<Recheck>(name);
+      if (recheck === undefined || kv.get(REGISTRATIONS + key) === undefined) return;
+      const attempt = recheck.attempt + 1;
+      if (outcome === "yes") this.#queue.enqueue(key, email.id, email.id, Date.now());
+      if (outcome === "unknown" && attempt < RECHECK_AFTER_MS.length) {
+        kv.put<Recheck>(name, { due: Date.now() + RECHECK_AFTER_MS[attempt] - RECHECK_AFTER_MS[attempt - 1], attempt });
+      } else {
+        kv.delete(name);
+      }
     });
   }
 
@@ -482,12 +567,68 @@ export class FastmailHookDriver extends DurableObject<Cloudflare.Env> {
     const times: number[] = [];
     const due = this.#queue.nextDue();
     if (due !== undefined) times.push(due);
+    for (const [, recheck] of kv.list<Recheck>({ prefix: RECHECKS })) times.push(recheck.due);
     if (this.#registrations().length > 0) times.push(kv.get<number>("pollAt") ?? Date.now());
     // With no hook left, a push subscription is deleted at once.
     else if (kv.get("push") !== undefined) times.push(Date.now());
     if (times.length > 0) await this.ctx.storage.setAlarm(Math.min(...times));
     else await this.ctx.storage.deleteAlarm();
   }
+}
+
+/** The folders a `Mailbox/get` of `id`, `name`, `parentId` and `role` returned. */
+function mailboxFolders(response: Record<string, unknown>): SearchFolder[] {
+  return (response as { list: Partial<SearchFolder>[] }).list.map(folder => ({
+    id: folder.id!, name: folder.name ?? "", parentId: folder.parentId ?? null, role: folder.role ?? null,
+  }));
+}
+
+/**
+ * Whether each new message matches its hook's search: `yes` for a hook with none, `no` when it
+ * doesn't, and `unknown` when its words didn't match and Fastmail's index may not have it yet.
+ * The index has it if a search for its own sender finds it, which is asked alongside, so a miss
+ * on an indexed message is final. Every check goes to Fastmail together.
+ */
+async function searchOutcomes(
+  connection: JmapConnection, folders: readonly SearchFolder[], candidates: readonly [string, HookRegistration, CreatedEmail][],
+): Promise<("yes" | "no" | "unknown")[]> {
+  const outcomes: ("yes" | "no" | "unknown")[] = [];
+  const checks: WordCheck[] = [];
+  /** For each check of a search, the candidate's index, and that of its indexing probe if it has one. */
+  const asked: { index: number; probe?: number }[] = [];
+  const now = Date.now();
+  candidates.forEach(([, registration, email], index) => {
+    if (registration.search === undefined) {
+      outcomes.push("yes");
+      return;
+    }
+    let settled: boolean | Record<string, unknown>;
+    try {
+      settled = settle(resolveSearch(parseSearch(registration.search.query), registration.search.folders, folders, now), email);
+    } catch (error) {
+      console.warn({ event: "fastmail.hooks.search.unusable", message: String(error) });
+      settled = false;
+    }
+    if (typeof settled === "boolean") {
+      outcomes.push(settled ? "yes" : "no");
+      return;
+    }
+    outcomes.push("unknown");
+    checks.push({ id: email.id, receivedAt: email.receivedAt, filter: settled });
+    // Without a sender to look for, a miss stays unknown until the rechecks run out.
+    const sender = email.from?.find(each => each.email)?.email;
+    if (sender) checks.push({ id: email.id, receivedAt: email.receivedAt, filter: { from: sender } });
+    asked.push({ index, ...sender ? { probe: checks.length - 1 } : {} });
+  });
+  if (checks.length === 0) return outcomes;
+  const found = await checkWords(calls => connection.request(calls), checks);
+  let at = 0;
+  for (const { index, probe } of asked) {
+    if (found[at]) outcomes[index] = "yes";
+    else if (probe !== undefined && found[probe]) outcomes[index] = "no";
+    at = (probe ?? at) + 1;
+  }
+  return outcomes;
 }
 
 // -- Push endpoint ------------------------------------------------------------------------------

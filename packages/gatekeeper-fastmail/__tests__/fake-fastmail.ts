@@ -142,6 +142,11 @@ export class FakeFastmail {
   onDownload?: () => void;
   /** The filter each Email/query received. */
   readonly filters: unknown[] = [];
+  /**
+   * Messages Fastmail's search index doesn't have yet: no word or header condition finds them,
+   * as Fastmail's own search may not find mail that has only just arrived.
+   */
+  readonly unindexed = new Set<string>();
   /** Whether the session reports the mail account read only, as a read-only token's might. */
   readOnly = false;
   /** Every send accepted, in order. */
@@ -356,7 +361,10 @@ export class FakeFastmail {
         }
         const position = (args.position as number | undefined) ?? 0;
         const limit = (args.limit as number | undefined) ?? matches.length;
-        return { ids: matches.slice(position, position + limit).map(email => email.id) };
+        return {
+          ids: matches.slice(position, position + limit).map(email => email.id),
+          ...args.calculateTotal ? { total: matches.length } : {},
+        };
       }
       case "Email/changes": {
         const since = Number(args.sinceState);
@@ -657,6 +665,13 @@ export class FakeFastmail {
     if (condition.operator === "AND") {
       return (condition.conditions as unknown[]).every(inner => this.#matches(email, inner));
     }
+    if (condition.operator === "OR") {
+      return (condition.conditions as unknown[]).some(inner => this.#matches(email, inner));
+    }
+    if (condition.operator === "NOT") {
+      return !(condition.conditions as unknown[]).some(inner => this.#matches(email, inner));
+    }
+    const indexed = !this.unindexed.has(email.id);
     return Object.entries(condition).every(([key, value]) => {
       switch (key) {
         case "inMailbox": return email.mailboxIds.includes(value as string);
@@ -666,14 +681,22 @@ export class FakeFastmail {
         case "hasKeyword": return email.keywords?.includes(value as string) === true;
         case "notKeyword": return email.keywords?.includes(value as string) !== true;
         case "hasAttachment": return (email.attachments?.length ?? 0) > 0 === value;
-        case "from": return words(email.from, value);
-        case "subject": return words(email.subject, value);
-        case "text": return words(`${email.from} ${email.subject} ${email.text ?? ""}`, value);
-        case "body": return words(email.text ?? "", value);
+        case "minSize": return (email.text ?? "").length + 500 >= (value as number);
+        case "maxSize": return (email.text ?? "").length + 500 < (value as number);
+        case "from": return indexed && words(email.from, value);
+        case "to": return indexed && words((email.to ?? []).join(" "), value);
+        case "cc": return indexed && words((email.cc ?? []).join(" "), value);
+        case "bcc": return indexed && words((email.bcc ?? []).join(" "), value);
+        case "subject": return indexed && words(email.subject, value);
+        case "text": return indexed && words(`${email.from} ${email.subject} ${email.text ?? ""}`, value);
+        case "body": return indexed && words(email.text ?? "", value);
         case "header": {
-          const [header, wanted] = value as [string, string];
-          if (header.toLowerCase() !== "message-id") throw new Error(`The fake can't filter on header ${header}.`);
-          return email.messageId !== undefined && email.messageId === wanted.replace(/^<|>$/g, "");
+          const [header, wanted] = value as [string, string?];
+          if (header.toLowerCase() === "message-id") {
+            return email.messageId !== undefined && email.messageId === wanted?.replace(/^<|>$/g, "");
+          }
+          const found = (email.headers ?? []).filter(each => each.name.toLowerCase() === header.toLowerCase());
+          return indexed && found.length > 0 && (wanted === undefined || found.some(each => words(each.value, wanted)));
         }
         default: throw new Error(`The fake can't filter on ${key}.`);
       }

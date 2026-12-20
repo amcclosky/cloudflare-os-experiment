@@ -221,6 +221,8 @@ describe("a folder connection", () => {
     expect(await ids(folder.run(["listEmails"], ["next"]))).toEqual(["e5"]);
     // A new binding by the old path finds no such folder.
     expect(failure(await binding(id, RECEIPTS).run(["listEmails"]))).toMatch(/no folder Projects\/Receipts/);
+    // Fastmail's address bar writes each space as `_`.
+    expect(await ids(binding(id, ["Projects", "Receipts_2026"]).run(["listEmails"], ["next"]))).toEqual(["e5"]);
   });
 
   it("matches the top-level Inbox by role, whatever the URL's case", async () => {

@@ -15,7 +15,9 @@ vi.mock("@gadgets/configurator-ui", () => ({
   Field: "Field",
   HierarchyPicker: "HierarchyPicker",
   Notice: "Notice",
+  RadioCards: "RadioCards",
   Section: "Section",
+  TextInput: "TextInput",
 }));
 
 afterEach(() => {
@@ -102,6 +104,21 @@ describe("the configurator's server side", () => {
     }
     expect(await call(id, "locate", "https://app.fastmail.com/mail/Nope/")).toBeNull();
     expect(await call(id, "locate", "https://mail.google.com/mail/")).toBeNull();
+  });
+
+  it("counts what a search finds, says why one can't be connected, and writes and reads its URL", async () => {
+    const { id } = await alice();
+    expect(await call(id, "countSearch", "from:shop")).toEqual({ count: 1 });
+    expect(await call(id, "countSearch", "in:Twin")).toEqual({ problem: expect.stringMatching(/More than one Fastmail folder is named Twin/) });
+    expect(await call(id, "countSearch", "fromin:contacts")).toEqual({ problem: expect.stringMatching(/fromin:/) });
+    const url = await call(id, "searchUrl", "from:shop in:Receipts") as string;
+    expect(url).toBe("https://app.fastmail.com/mail/search:from%3Ashop+in%3AReceipts/");
+    expect(await call(id, "searchIn", url)).toBe("from:shop in:Receipts");
+    // A search this can't run still comes back to the form, for the user to fix.
+    expect(await call(id, "searchIn", "https://app.fastmail.com/mail/search:fromin%3Acontacts/")).toBe("fromin:contacts");
+    expect(await call(id, "searchIn", "https://app.fastmail.com/mail/Projects/")).toBeNull();
+    expect(await call(id, "locate", url)).toBeNull();
+    expect(await open(id, MAILBOX_TYPE, ["searchUrl", "fromin:contacts"])).toMatchObject({ error: expect.stringMatching(/fromin:/) });
   });
 
   it("asks for a reconnect once Fastmail refuses the token", async () => {

@@ -26,9 +26,16 @@ export type FastmailConfiguratorStatus =
   | { state: "unavailable"; message: string };
 
 export type FastmailConfiguratorValues = {
+  /** `folder` (the default) to connect the mailbox or a folder, `search` to connect a search. */
+  mode?: string | null;
   /** What is chosen: `mailbox`, or a folder's ref. */
   ref?: string | null;
+  /** The search to connect, as Fastmail's search box takes it. */
+  query?: string | null;
 };
+
+/** What a search finds now, or why it can't be connected, written for the user. */
+export type FastmailConfiguratorSearchCount = { count: number } | { problem: string };
 
 export interface FastmailConfiguratorRpc {
   /** The mailbox's address and folders. Rejections carry a message written for the user. */
@@ -37,4 +44,10 @@ export interface FastmailConfiguratorRpc {
   locate(resourceUrl: string): Promise<string | null>;
   /** The resource URL a ref binds. Throws, with why, for a folder that's gone or can't be bound. */
   resourceUrlFor(ref: string): Promise<string>;
+  /** The search a resource URL names, or null when it names none. */
+  searchIn(resourceUrl: string): Promise<string | null>;
+  /** How many messages a search finds now, or why it can't be connected. */
+  countSearch(query: string): Promise<FastmailConfiguratorSearchCount>;
+  /** The resource URL that connects a search. Throws, with why, for one that can't be connected. */
+  searchUrl(query: string): Promise<string>;
 }

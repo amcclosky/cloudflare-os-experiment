@@ -298,9 +298,9 @@ async function forwardLetter(
   });
 }
 
-/** Starts a draft from `letter`, by `folderId`'s connection (null for the whole mailbox). */
+/** Starts a draft from `letter`, filed under the connection's `draftScope()` (null for the whole mailbox). */
 async function startDraft(context: MailboxContext, letter: Letter): Promise<FastmailDraft> {
-  const folderId = await context.folderId();
+  const folderId = await context.draftScope();
   const draftId = context.outbox.startDraft(folderId);
   await context.submit("draftCreate", { draftId, letter });
   return new DraftImpl(context, draftId);
@@ -418,7 +418,7 @@ function pendingDrafts(pending: readonly PendingAction[]): Map<string, Letter | 
  * connection can't see it. With `bodies`, each letter's text and HTML are read too.
  */
 async function draftStates(context: MailboxContext, draftIds: readonly string[], bodies: boolean): Promise<DraftState[]> {
-  const folderId = await context.folderId();
+  const folderId = await context.draftScope();
   const pending = pendingDrafts(context.pending());
   const visible = draftIds.filter(id => folderId === null || context.outbox.folderOf(id) === folderId);
   const unread = visible.filter(id => !pending.has(id)).flatMap(id => {
@@ -481,7 +481,7 @@ function partInfo(part: LetterPart): FastmailAttachmentInfo {
 
 /** Every draft the connection can see, newest first. */
 export async function listDrafts(context: MailboxContext): Promise<Cursor<FastmailDraftEntry>> {
-  const folderId = await context.folderId();
+  const folderId = await context.draftScope();
   let ids: string[];
   if (folderId === null) {
     const drafts = (await context.roles()).get("drafts");

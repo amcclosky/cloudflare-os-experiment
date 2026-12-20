@@ -53,7 +53,8 @@ export function folderNames(folders: readonly Folder[], folder: Folder): string[
 
 /**
  * The folder at `path`, its names from the top level down. The top-level Inbox is matched by its
- * role whatever the name's case, as Fastmail's URLs do; every other name must match exactly.
+ * role whatever the name's case, as Fastmail's URLs do; every other name must match exactly, or as
+ * Fastmail's address bar writes it, each space as `_` (`Outliers_Inbox` for "Outliers Inbox").
  * @returns The folder, or why there isn't one: no folder has that path, or the first `depth + 1`
  * names name more than one.
  */
@@ -63,12 +64,19 @@ export function findFolder(
   let parentId: string | null = null;
   let found: Folder | undefined;
   for (const [depth, name] of path.entries()) {
-    const matches = folders.filter(folder => folder.parentId === parentId && (folder.name === name
-      || (depth === 0 && folder.role === "inbox" && name.toLowerCase() === "inbox")));
+    const siblings = folders.filter(folder => folder.parentId === parentId);
+    const exact = siblings.filter(folder => folder.name === name
+      || (depth === 0 && folder.role === "inbox" && name.toLowerCase() === "inbox"));
+    const matches = exact.length > 0 ? exact : siblings.filter(folder => urlName(folder.name) === name);
     if (matches.length === 0) return { missing: true };
     if (matches.length > 1) return { ambiguousAt: depth };
     found = matches[0];
     parentId = found.id;
   }
   return found === undefined ? { missing: true } : { folder: found };
+}
+
+/** A folder name as Fastmail's address bar writes it: each space as `_`. */
+export function urlName(name: string): string {
+  return name.replace(/ /g, "_");
 }

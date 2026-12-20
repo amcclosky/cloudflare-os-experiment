@@ -43,6 +43,8 @@ import {
   type MailboxTarget,
 } from "./resources.js";
 import { JmapConnection } from "./connection.js";
+import { readFolders, type Folder } from "./folders.js";
+import { findSearchFolder, folderOperands, parseSearch, resolveSearch, type ResolvedSearch, type SearchNode } from "./search.js";
 import { FastmailConfiguratorUI, FastmailContactsConfiguratorUI } from "./configurator.js";
 import CONFIGURATOR_HTML from "./generated/fastmail-configurator-ui.txt";
 import CONTACTS_CONFIGURATOR_HTML from "./generated/fastmail-contacts-configurator-ui.txt";
@@ -134,6 +136,8 @@ export type MailboxProps = MailboxTarget & AccountProps;
 
 /** Where a folder binding keeps its folder's ID, pinned the first time it is used. */
 const FOLDER_ID_KEY = "folderId";
+/** Where a search binding keeps the folder each `in:` of its search names, by the `in:` as written. */
+const SEARCH_FOLDERS_KEY = "searchFolders";
 
 /** The verifier `verifyObserverAccess()` receives, which `FastmailUser.getVerifier()` minted. */
 type FastmailVerifierApi = GatekeeperUserVerifier & { getPrimaryMailAccountId(): Promise<string> };
@@ -164,7 +168,16 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
   readonly #actions: BoundActionSet<Actions> = DECLARED_ACTIONS.bind(this.#journal, this.#host);
 
   async describe(): Promise<ResourceDescription> {
-    const { folderPath } = this.ctx.props;
+    const { folderPath, search } = this.ctx.props;
+    if (search !== undefined) {
+      return {
+        url: mailboxUrl({ folderPath: null, search }),
+        title: `Fastmail search: ${search}`,
+        snippet: "Read and tidy the mail a Fastmail search finds.",
+        suggestedBindingName: "FASTMAIL_SEARCH",
+        tsType: "FastmailScopedSession",
+      };
+    }
     return {
       url: mailboxUrl({ folderPath }),
       title: folderPath ? `Fastmail folder ${folderPath.join("/")}` : "Fastmail mailbox",
@@ -191,8 +204,8 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<FastmailScopedSession> {
     const context = await this.#context(approvalQueue, branch);
-    // A folder connection gets no folder listing, as `describe()` types it.
-    return this.ctx.props.folderPath === null
+    // A folder or search connection gets no folder listing, as `describe()` types it.
+    return this.ctx.props.folderPath === null && this.ctx.props.search === undefined
       ? new MailboxSessionImpl(context)
       : new ScopedSessionImpl(context);
   }
@@ -215,6 +228,7 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
         actions: await this.#actions.session(queue, branch),
         host: this.#host,
         folderId: reader => this.#folderId(reader),
+        search: reader => this.#search(reader),
         convertPdf: pdfConverter(this.env, FASTMAIL_PDF),
         subscribe: (context, threadId, hook) => this.#subscribe(context, threadId, hook),
       });
@@ -231,10 +245,11 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
   async #subscribe(
     context: MailboxContext, threadId: string | undefined, hook: RpcStub<FastmailEmailHookTarget>,
   ): Promise<void> {
-    const { folderPath, userObjectId } = this.ctx.props;
-    const boundFolder = await context.folderId();
-    let folderId = boundFolder;
-    if (threadId === undefined && folderId === null) {
+    const { folderPath, search, userObjectId } = this.ctx.props;
+    let folderId = await context.folderId();
+    // Resolved now, so a search that can't run refuses the hook, and its folders are pinned.
+    const bound = await context.search() === null ? undefined : search;
+    if (threadId === undefined && folderId === null && bound === undefined) {
       folderId = (await context.roles()).get("inbox") ?? null;
       if (folderId === null) throw new Error("This Fastmail account has no Inbox.");
     }
@@ -242,12 +257,15 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
     using delivery: RpcStub<FastmailHookDelivery> = await this.ctx.restore(params);
     const props: FastmailHookProps = {
       key: crypto.randomUUID(), userObjectId, folderId, ...params, delivery,
+      ...bound === undefined ? {} : {
+        search: { query: bound, folders: this.ctx.storage.kv.get<Record<string, string>>(SEARCH_FOLDERS_KEY) ?? {} },
+      },
     };
     const controller = this.ctx.exports.FastmailHookController({ props });
-    const where = folderPath === null ? "the Fastmail Inbox" : `the Fastmail folder ${folderPath.join("/")}`;
-    const watched = threadId === undefined
-      ? `arriving in ${where}`
-      : `arriving in one Fastmail conversation${folderPath === null ? "" : ` in the folder ${folderPath.join("/")}`}`;
+    const folder = folderPath === null ? null : `the Fastmail folder ${folderPath.join("/")}`;
+    const within = bound !== undefined ? ` that the Fastmail search "${bound}" finds` : folder === null ? "" : ` in ${folder}`;
+    const watched = threadId !== undefined ? `arriving in one Fastmail conversation${within}`
+      : bound !== undefined ? `arriving${within}` : `arriving in ${folder ?? "the Fastmail Inbox"}`;
     // Worker RPC's mapped types can't relate the controller's hook type to bindHook's.
     await context.queue.bindHook(controller as never, hook, {
       title: "Watch for new Fastmail messages",
@@ -271,6 +289,30 @@ export class FastmailMailboxGatekeeper extends DurableObject<Cloudflare.Env, Mai
     if (raced !== undefined) return raced;
     this.ctx.storage.kv.put(FOLDER_ID_KEY, resolved);
     return resolved;
+  }
+
+  /**
+   * A search binding's search as JMAP conditions now, with each folder an `in:` names found once
+   * and kept, so renaming or moving the folder in Fastmail keeps the search on it. Null for any
+   * other binding.
+   */
+  async #search(context: MailboxContext): Promise<ResolvedSearch | null> {
+    const { search } = this.ctx.props;
+    if (search === undefined) return null;
+    const node = parseSearch(search);
+    const folders = await readFolders(context.connection);
+    return resolveSearch(node, this.#searchFolders(node, folders), folders, Date.now());
+  }
+
+  /** The folder each `in:` of `node` names, finding and keeping any not found before. */
+  #searchFolders(node: SearchNode, folders: readonly Folder[]): Record<string, string> {
+    const kv = this.ctx.storage.kv;
+    const pinned = { ...kv.get<Record<string, string>>(SEARCH_FOLDERS_KEY) };
+    const missing = folderOperands(node).filter(operand => pinned[operand] === undefined);
+    if (missing.length === 0) return pinned;
+    for (const operand of missing) pinned[operand] = findSearchFolder(folders, operand);
+    kv.put(SEARCH_FOLDERS_KEY, pinned);
+    return pinned;
   }
 
   async verifyObserverAccess(
