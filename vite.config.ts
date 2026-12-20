@@ -77,6 +77,8 @@ export default defineConfig({
       '**/node_modules/**',
       '**/.wrangler/**',
       '**/worker-configuration.d.ts',
+      // Kumo's Artifacts block, copied as is by `kumo add` and updated by adding it again.
+      'packages/gatekeeper-projects/app/components/kumo/**',
     ],
     overrides: [
       {

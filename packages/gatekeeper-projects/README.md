@@ -1,0 +1,66 @@
+# Projects Gatekeeper
+
+Git projects for each user, stored in [Cloudflare Artifacts](https://developers.cloudflare.com/artifacts/).
+A sidebar page, **Projects**, lists the signed-in user's projects and lets them browse each one
+much as GitHub does: files, branches and tags, history, single commits with their diffs, and
+comparisons between refs. From the same page a user creates, imports, forks and deletes projects,
+and gets a `git clone` command with a day-long write token. A workspace connects to a project as it
+connects to a GitHub repository, and its agents read it through `src/types.d.ts`.
+
+`cf-os` deploys it as the optional Gatekeeper `projects` when `deployment.jsonc` selects it under
+`gatekeepers`, with the Artifacts namespace it uses (see `docs/customization.md#optional-gatekeepers`):
+
+```jsonc
+"projects": { "name": "cfos-exp-gk-projects", "artifacts": { "namespace": "cfos-exp-projects" } }
+```
+
+The deploy token needs **Artifacts > Edit** on the account.
+
+## Accounts and ownership
+
+The Gatekeeper provisions an account for each user automatically, as Context Library does; there is
+nothing to connect. Every user sees only the projects they own. Each project is a repository named
+`p<hash>.<project>`, where `<hash>` is the first 16 hex digits of the SHA-256 of the user's
+account ID. Ownership comes from that prefix alone, so the Gatekeeper keeps no index of its own.
+The page and the agent API name projects only by `<project>`.
+
+A project name is 1 to 64 characters of letters, digits, `.`, `_` and `-`, and can't start with
+`.`. Imports take only public HTTPS remotes.
+
+## Connections
+
+A project's URL is `<BASE_URL>/<project>`, such as
+`https://os.example.com/gatekeeper/projects/site`. Opened in a browser, it redirects to the
+Projects page. Bound in a workspace, it gives agents a `Project` with:
+
+| Method | Reads |
+| --- | --- |
+| `getMetadata()` | Name, description, default branch, last push |
+| `listBranches()`, `listTags()` | Refs and the commits they point to |
+| `resolveRef(ref?)` | A ref's commit, the default branch's when omitted |
+| `getCommit(ref?)`, `listCommits(filter?)` | Commits, newest first |
+| `compare(base, head)` | Merge base, commits and per-file patches |
+| `listFiles(path?, ref?)`, `readFile(path, ref?)` | Folders and file text |
+
+Only the account that owns a project can bind it. Every read reports the project as the session's
+subresource, so only its owner may observe what the session read. Every commit a read returns is
+advertised to the workspace's Git cache, and `gitPull` fetches those commits from Artifacts with a
+ten-minute read token, so a worktree can check them out.
+
+This first version is read-only for agents: every action is refused. People push with `git` and a
+token from the page.
+
+## Developing
+
+```sh
+pnpm exec vp run -F gatekeeper-projects build   # the page, the picker, the Worker
+pnpm exec vp run -F gatekeeper-projects test    # Vitest, against Miniflare's local Artifacts
+```
+
+The tests run on Miniflare's local Artifacts simulator. It serves real Git repositories, so they
+push commits over HTTP (`__tests__/git.ts`) and read them back through the Gatekeeper.
+
+The page is the Kumo Artifacts block (`app/components/kumo/artifacts`, added with
+`pnpm exec kumo add Artifacts`), wired to `ProjectsAppApi` in `app/ProjectsPage.tsx`. It is built
+into one HTML file, `src/generated/app.txt`. The build escapes every character above U+00FF,
+because upstream's release build requires a Worker bundle to stay within Latin-1.

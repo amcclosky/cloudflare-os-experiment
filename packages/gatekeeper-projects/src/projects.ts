@@ -1,0 +1,505 @@
+// The Projects Gatekeeper: each user's own Git repositories, kept in Cloudflare Artifacts.
+//
+// - `GatekeeperVendor` auto-provisions one `ProjectsAccount` per user, under the mode the
+//   deployment's admin picks, as Scheduled Tasks does. Nothing is connected with credentials: the
+//   Worker's Artifacts binding reaches the namespace, and the account's prefix scopes it.
+// - `ProjectsAccount.startAppUi()` is the Projects page in the sidebar (`app.ts`).
+// - A project is a resource a workspace connects, `<BASE_URL>/<project>`: `ProjectGatekeeper` is
+//   its facet, and its session (`ProjectSessionImpl`) is the read-only `Project` of `types.d.ts`.
+
+import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
+import { skipRpcValidation, validateRpc } from "capnweb-validate";
+import type {
+  AccountDescription,
+  ActionKind,
+  AgentCatalog,
+  AppUiContext,
+  ApprovalQueue,
+  Gatekeeper,
+  GatekeeperConnectCallback,
+  GatekeeperConnectOptions,
+  GatekeeperUiFrame,
+  GatekeeperUser,
+  GatekeeperUserVerifier,
+  GitOid,
+  GitPullHints,
+  GitPullTransfer,
+  ResourceConfiguratorFrame,
+  ResourceDescription,
+  SupportedResource,
+  VendorDescription,
+} from "@gadgets/workshop-shared/gatekeeper";
+import { resourceTypeUrlPattern, workerVersionTag } from "@gadgets/workshop-shared/gatekeeper";
+import { advertiseCommits } from "@gadgets/gatekeeper-kit/git-objects";
+import { startGitPull } from "@gadgets/gatekeeper-kit/git-pull-transfer";
+import type { ArtifactCommit } from "@cloudflare/artifacts";
+import { ProjectsAppApi } from "./app.js";
+import type { ProjectsConfiguratorRpc } from "./configurator/projects-configurator-types.js";
+import { parseProjectUrl, projectSubresource, projectUrl, projectUrlPattern } from "./names.js";
+import { ProjectStore } from "./store.js";
+import type {
+  Project,
+  ProjectCommit,
+  ProjectCommitFilter,
+  ProjectComparison,
+  ProjectFileEntry,
+  ProjectMetadata,
+  ProjectRef,
+} from "./types.js";
+import TYPES_CODE from "./types.txt";
+import APP_HTML from "./generated/app.txt";
+import CONFIGURATOR_HTML from "./generated/projects-configurator-ui.txt";
+
+const ICON = {
+  url: "data:image/svg+xml," + encodeURIComponent(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256' fill='none' stroke='currentColor' " +
+    "stroke-width='16' stroke-linecap='round' stroke-linejoin='round'>" +
+    "<circle cx='68' cy='60' r='24'/><circle cx='68' cy='196' r='24'/><circle cx='188' cy='92' r='24'/>" +
+    "<line x1='68' y1='84' x2='68' y2='172'/><path d='M188 116v8a32 32 0 0 1-32 32H100a32 32 0 0 0-32 32'/></svg>"),
+};
+
+/** Where this Worker answers, `<origin>/gatekeeper/projects`; the deploy sets `BASE_URL`. */
+function baseUrl(env: Cloudflare.Env): string {
+  return (env.BASE_URL || "http://localhost:8787/gatekeeper/projects").replace(/\/+$/, "");
+}
+
+function projectResource(env: Cloudflare.Env): SupportedResource {
+  return {
+    id: "project",
+    urlPattern: projectUrlPattern(baseUrl(env)),
+    title: "Project",
+    description: "One of your Git projects: its branches, history and files.",
+    icon: ICON,
+    // Projects belong to the account that made them; no collaborator's account owns them.
+    ownerOnly: true,
+  };
+}
+
+/** The most a session's `listCommits()` returns at once. */
+const MAX_COMMIT_PAGE = 100;
+/** The largest file `readFile()` returns. */
+const MAX_READ_BYTES = 1024 * 1024;
+/** How long a read token for fetching lasts; one is made for each pull. */
+const PULL_TOKEN_TTL_SECONDS = 600;
+
+// -----------------------------------------------------------------------------------------------
+// Vendor
+
+@validateRpc()
+export class GatekeeperVendor extends WorkerEntrypoint<Cloudflare.Env> {
+  async describe(): Promise<VendorDescription> {
+    return {
+      displayName: "Projects",
+      url: "https://developers.cloudflare.com/artifacts/",
+      logo: ICON,
+      tagline: "Your own Git projects, kept in Cloudflare Artifacts",
+      description:
+        "Create, import and browse Git projects in the Projects page, and connect one to a workspace " +
+        "so agents can read its history and work on it in a worktree.",
+      autoProvisionsAccount: true,
+      providesAuth: false,
+    };
+  }
+
+  /** The version tag of this Worker's running version, for the deployment's admins. */
+  async versionTag(): Promise<string | undefined> {
+    return workerVersionTag(this.env);
+  }
+
+  /** Mints a new account: a random ID, from which its projects' names are derived. */
+  @skipRpcValidation()
+  async createAccount(): Promise<Fetcher<GatekeeperUser>> {
+    return this.ctx.exports.ProjectsAccount({
+      props: { accountId: crypto.randomUUID() },
+    }) as unknown as Fetcher<GatekeeperUser>;
+  }
+
+  connectAccount(
+    _callback: Fetcher<GatekeeperConnectCallback>,
+    _options?: GatekeeperConnectOptions,
+  ): Promise<{ url: string }> {
+    throw new Error("Projects is added from Connectors and has no connect flow.");
+  }
+
+  async getSupportedResources(_options?: { userId?: string }): Promise<SupportedResource[]> {
+    return [projectResource(this.env)];
+  }
+
+  async getTypeScriptTypes(): Promise<string> {
+    return TYPES_CODE;
+  }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Account
+
+type AccountProps = { accountId: string };
+
+@validateRpc()
+export class ProjectsAccount extends WorkerEntrypoint<Cloudflare.Env, AccountProps> implements GatekeeperUser {
+  async describe(): Promise<AccountDescription> {
+    return {
+      displayName: "Projects",
+      avatar: ICON,
+      providesUi: { title: "Projects", icon: ICON },
+    };
+  }
+
+  /** The Projects page: the user's projects, to browse, create, import, fork, delete and clone. */
+  async startAppUi(_context: AppUiContext): Promise<GatekeeperUiFrame> {
+    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+    return { iframeHtml: APP_HTML, ui: new RpcStub(new ProjectsAppApi(store)) };
+  }
+
+  async getSupportedResources(): Promise<SupportedResource[]> {
+    return [projectResource(this.env)];
+  }
+
+  /** The facet for one of the account's projects; throws for a project it doesn't have. */
+  async getGatekeeperClassFor(url: string): Promise<{
+    class: DurableObjectClass<Gatekeeper<Project>>;
+    resource: SupportedResource;
+  }> {
+    const project = parseProjectUrl(baseUrl(this.env), url);
+    if (project === undefined) throw new Error(`Not a project URL: ${url}`);
+    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+    await store.get(project);
+    const props: ProjectProps = { accountId: this.ctx.props.accountId, project };
+    return { class: this.ctx.exports.ProjectGatekeeper({ props }), resource: projectResource(this.env) };
+  }
+
+  async startResourceConfigurator(resourceTypeId: string): Promise<ResourceConfiguratorFrame> {
+    resourceTypeUrlPattern([projectResource(this.env)], resourceTypeId);
+    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+    return {
+      iframeHtml: CONFIGURATOR_HTML,
+      ui: new RpcStub(new ProjectsConfiguratorUI(store, baseUrl(this.env))),
+    };
+  }
+
+  /** Nothing to grant: the account reaches its projects through the Worker's binding. */
+  async ensureResources(_resourceTypeIds: string[]): Promise<{ url?: string }> {
+    return {};
+  }
+
+  /**
+   * Removing Projects leaves the projects in Artifacts, under a prefix no later account has:
+   * deleting a user's Git history is theirs to do on the Projects page.
+   */
+  async revoke(): Promise<void> {}
+
+  reconnect(): Promise<{ url: string }> {
+    throw new Error("Projects has no credentials to reconnect.");
+  }
+
+  commitReconnect(_stageId: string): Promise<void> {
+    throw new Error("Projects has no credentials to reconnect.");
+  }
+
+  async getAuthenticatedEmail(): Promise<string | null> {
+    return null;
+  }
+
+  @skipRpcValidation()
+  async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
+    return this.ctx.exports.ProjectsVerifier({ props: this.ctx.props });
+  }
+}
+
+/** The account's verifier, with the one question `ProjectGatekeeper` asks of it. */
+export interface ProjectsVerifierApi extends GatekeeperUserVerifier {
+  /** Whether `repo` is one of this account's repos. */
+  ownsRepo(repo: string): Promise<boolean>;
+}
+
+@validateRpc()
+export class ProjectsVerifier extends WorkerEntrypoint<Cloudflare.Env, AccountProps> implements ProjectsVerifierApi {
+  async ownsRepo(repo: string): Promise<boolean> {
+    return (await ProjectStore.open(this.env, this.ctx.props.accountId)).owns(repo);
+  }
+}
+
+/** The configurator's server side: the user's own projects, shown to the user, so no observation. */
+@validateRpc()
+export class ProjectsConfiguratorUI extends RpcTarget implements ProjectsConfiguratorRpc {
+  readonly #store: ProjectStore;
+  readonly #baseUrl: string;
+
+  constructor(store: ProjectStore, base: string) {
+    super();
+    this.#store = store;
+    this.#baseUrl = base;
+  }
+
+  async listProjects(query: string): Promise<{ value: string; title: string; subtitle?: string }[]> {
+    return (await this.#store.list(query)).slice(0, 50).map(project => ({
+      value: project.name,
+      title: project.name,
+      ...(project.description ? { subtitle: project.description } : {}),
+    }));
+  }
+
+  async resourceUrl(project: string): Promise<string> {
+    await this.#store.get(project);
+    return projectUrl(this.#baseUrl, project);
+  }
+}
+
+// -----------------------------------------------------------------------------------------------
+// One connected project
+
+type ProjectProps = { accountId: string; project: string };
+
+@validateRpc()
+export class ProjectGatekeeper extends DurableObject<Cloudflare.Env, ProjectProps> implements Gatekeeper<Project> {
+  async describe(): Promise<ResourceDescription> {
+    return {
+      url: projectUrl(baseUrl(this.env), this.ctx.props.project),
+      title: this.ctx.props.project,
+      snippet: "A Git project: its branches, history and files.",
+      suggestedBindingName: "PROJECT",
+      tsType: "Project",
+    };
+  }
+
+  async getTypeScriptTypes(): Promise<string> {
+    return TYPES_CODE;
+  }
+
+  /** Nothing to auto-approve: a session submits no actions. */
+  async getAutoApprovableActions(): Promise<ActionKind[]> {
+    return [];
+  }
+
+  async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<Project> {
+    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+    return new ProjectSessionImpl(approvalQueue.dup(), store, this.ctx.props.project);
+  }
+
+  async getAgentCatalog(): Promise<AgentCatalog | null> {
+    return null;
+  }
+
+  /**
+   * Streams the requested commits from the project's Git remote, authenticated with a read token
+   * made for this pull. The workspace asks only for commits a read has advertised.
+   */
+  async gitPull(oids: GitOid[], options: GitPullHints): Promise<GitPullTransfer> {
+    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+    using repo = await store.repo(this.ctx.props.project);
+    const [info, token] = await Promise.all([repo.info(), repo.createToken("read", PULL_TOKEN_TTL_SECONDS)]);
+    return startGitPull(body => uploadPack(info.remote, token.plaintext, body), oids, options);
+  }
+
+  /** Projects are their owner's alone: a collaborator is allowed only if the project is theirs. */
+  async verifyObserverAccess(
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
+  ): Promise<{ allowedObserverIds: string[] }> {
+    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+    const repo = store.repoName(this.ctx.props.project);
+    if (subresources.some(id => id !== projectSubresource(repo))) {
+      throw new Error("This connection was asked about a resource it never reported.");
+    }
+    const allowed = await Promise.all(observers.map(async ({ id, verifier }) =>
+      await (verifier as unknown as Fetcher<ProjectsVerifierApi>).ownsRepo(repo) ? [id] : []));
+    return { allowedObserverIds: allowed.flat() };
+  }
+
+  /** Required, though the current Gatekeeper interface does not declare it. Nothing was observed before. */
+  async getHistoricalSubresources(): Promise<string[]> {
+    return [];
+  }
+
+  /** Compatibility only: access is checked in verifyObserverAccess(), against reported resources. */
+  async addObserver(_id: string, _verifier: Fetcher<GatekeeperUserVerifier>): Promise<void> {}
+
+  async removeObserver(_id: string): Promise<void> {}
+
+  applyAction(_action: number): Promise<void> {
+    throw new Error("Projects submits no actions yet.");
+  }
+
+  rejectAction(_action: number): Promise<void> {
+    throw new Error("Projects submits no actions yet.");
+  }
+
+  revertAction(_action: number): Promise<void | { message?: string; canRetry?: boolean; restart?: boolean }> {
+    throw new Error("Projects submits no actions yet.");
+  }
+}
+
+/** POSTs a Git protocol v2 `upload-pack` request to `remote`, refusing anything but a Git answer. */
+async function uploadPack(remote: string, token: string, body: Uint8Array): Promise<Response> {
+  const response = await fetch(`${remote}/git-upload-pack`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-git-upload-pack-request",
+      Accept: "application/x-git-upload-pack-result",
+      "Git-Protocol": "version=2",
+      Authorization: `Bearer ${token}`,
+    },
+    body,
+    redirect: "manual",
+  });
+  const type = response.headers.get("content-type") ?? "";
+  if (!response.ok || !type.startsWith("application/x-git-upload-pack-result")) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`git fetch from Artifacts failed: HTTP ${response.status}`);
+  }
+  return response;
+}
+
+// -----------------------------------------------------------------------------------------------
+// Session
+
+@validateRpc()
+class ProjectSessionImpl extends RpcTarget implements Project {
+  readonly #queue: RpcStub<ApprovalQueue>;
+  readonly #store: ProjectStore;
+  readonly #project: string;
+  readonly #repo: string;
+
+  constructor(queue: RpcStub<ApprovalQueue>, store: ProjectStore, project: string) {
+    super();
+    this.#queue = queue;
+    this.#store = store;
+    this.#project = project;
+    this.#repo = store.repoName(project);
+  }
+
+  [Symbol.dispose](): void {
+    this.#queue[Symbol.dispose]();
+  }
+
+  async getMetadata(): Promise<ProjectMetadata> {
+    const [project, refs] = await Promise.all([this.#store.get(this.#project), this.#refs()]);
+    await this.#observe("Read project details", "Read the project's name, default branch and remote.");
+    return {
+      name: project.name,
+      description: project.description,
+      defaultBranch: refs.defaultBranch,
+      remote: project.remote ?? "",
+      source: project.source,
+      createdAt: new Date(project.created_at),
+      lastPushAt: project.last_push_at ? new Date(project.last_push_at) : null,
+    };
+  }
+
+  async listBranches(): Promise<ProjectRef[]> {
+    const refs = (await this.#refs()).branches.map(ref => ({ name: ref.name, commit: ref.hash }));
+    await this.#observe("List branches", "Listed the project's branches.", refs.map(ref => ref.commit));
+    return refs;
+  }
+
+  async listTags(): Promise<ProjectRef[]> {
+    const refs = (await this.#refs()).tags.map(ref => ({ name: ref.name, commit: ref.hash }));
+    await this.#observe("List tags", "Listed the project's tags.", refs.map(ref => ref.commit));
+    return refs;
+  }
+
+  async resolveRef(ref?: string): Promise<string> {
+    const commit = await this.#head(ref);
+    await this.#observe("Resolve ref", `Resolved ${ref || "the default branch"} to a commit.`, [commit.hash]);
+    return commit.hash;
+  }
+
+  async getCommit(ref?: string): Promise<ProjectCommit> {
+    const commit = commitFromMetadata(await this.#head(ref));
+    await this.#observe("Read commit", `Read commit ${commit.id}.`, [commit.id, ...commit.parents]);
+    return commit;
+  }
+
+  async listCommits(options: ProjectCommitFilter = {}): Promise<ProjectCommit[]> {
+    const limit = Math.min(Math.max(Math.trunc(options.limit ?? 30), 1), MAX_COMMIT_PAGE);
+    const offset = Math.max(Math.trunc(options.offset ?? 0), 0);
+    using repo = await this.#store.repo(this.#project);
+    const commits = (await repo.log({ ...(options.ref ? { ref: options.ref } : {}), limit, offset }))
+      .map(commitFromMetadata);
+    await this.#observe("List commits", `Listed ${commits.length} commits of ${options.ref || "the default branch"}.`,
+      commits.flatMap(commit => [commit.id, ...commit.parents]));
+    return commits;
+  }
+
+  async compare(base: string, head: string): Promise<ProjectComparison> {
+    const diff = await this.#store.loaders.compare({ ...this.#store.target(this.#project), base, head, mode: "branch" });
+    const result: ProjectComparison = {
+      mergeBase: commitFromSdk(diff.mergeBase ?? diff.base),
+      head: commitFromSdk(diff.head),
+      commits: (diff.commits ?? []).map(commitFromSdk),
+      files: diff.files.map(file => ({
+        path: file.path,
+        ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        patch: file.patch,
+      })),
+      truncated: diff.truncated,
+    };
+    await this.#observe("Compare refs", `Compared ${head} with ${base}.`,
+      [result.mergeBase.id, result.head.id, ...result.commits.map(commit => commit.id)]);
+    return result;
+  }
+
+  async listFiles(path = "", ref = ""): Promise<ProjectFileEntry[]> {
+    const entries = await this.#store.loaders.tree({ ...this.#store.target(this.#project), ref, path });
+    await this.#observe("List files", `Listed ${path || "the root folder"} at ${ref || "the default branch"}.`);
+    return entries.map(entry => ({ name: entry.name, type: ENTRY_TYPES[entry.type] }));
+  }
+
+  async readFile(path: string, ref = ""): Promise<string> {
+    if (!path) throw new Error("Name the file to read.");
+    const file = await this.#store.loaders.file({ ...this.#store.target(this.#project), ref, path });
+    if (file.isBinary) throw new Error(`${path} is a binary file; mount a worktree to read it.`);
+    if (file.size > MAX_READ_BYTES) throw new Error(`${path} is over 1 MiB; mount a worktree to read it.`);
+    await this.#observe("Read file", `Read ${path} at ${ref || "the default branch"}.`);
+    return file.file.contents;
+  }
+
+  #refs() {
+    return this.#store.loaders.refs(this.#store.target(this.#project));
+  }
+
+  async #head(ref?: string): Promise<ArtifactsCommitMetadata> {
+    using repo = await this.#store.repo(this.#project);
+    const [commit] = await repo.log({ ...(ref ? { ref } : {}), limit: 1 });
+    if (!commit) throw new Error(ref ? `The project has no ref ${ref}.` : "Nothing has been pushed to the project yet.");
+    return commit;
+  }
+
+  /**
+   * Authorizes the observation every read makes, reporting the project, and advertises the commit
+   * ids the read returns, so a workspace that mounts one pulls it from here.
+   */
+  async #observe(title: string, description: string, commits: string[] = []): Promise<void> {
+    await this.#queue.authorizeObservation({ title, description, subresources: [projectSubresource(this.#repo)] });
+    if (commits.length === 0) return;
+    using cache = await this.#queue.getGitCache();
+    await advertiseCommits(cache, commits);
+  }
+}
+
+const ENTRY_TYPES: Record<ArtifactsTreeEntryType, ProjectFileEntry["type"]> = {
+  tree: "folder", blob: "file", exec: "executable", symlink: "symlink", gitlink: "submodule",
+};
+
+function commitFromMetadata(commit: ArtifactsCommitMetadata): ProjectCommit {
+  return {
+    id: commit.hash,
+    message: commit.message,
+    author: { ...commit.author, date: new Date(commit.authoredAt * 1000) },
+    committer: { ...commit.committer, date: new Date(commit.committedAt * 1000) },
+    parents: commit.parents,
+  };
+}
+
+function commitFromSdk(commit: ArtifactCommit): ProjectCommit {
+  return {
+    id: commit.hash,
+    message: commit.message,
+    author: { name: commit.author.name, email: commit.author.email, date: new Date(commit.authoredAt) },
+    committer: { name: commit.committer.name, email: commit.committer.email, date: new Date(commit.committedAt) },
+    parents: [...commit.parents],
+  };
+}

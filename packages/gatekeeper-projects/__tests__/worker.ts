@@ -1,0 +1,98 @@
+// Test worker for the workerd suite. Re-exports the production entrypoints, and adds `TestProjects`,
+// which reaches a project's gatekeeper as the overseer does: as a facet, with a queue that records
+// what its sessions observe and which commits they advertise.
+
+import { RpcTarget } from "cloudflare:workers";
+import { GatekeeperTestHost, RecordingQueue, outcome, type Outcome } from "@gadgets/gatekeeper-kit/testing";
+import type {
+  Gatekeeper, GatekeeperUserVerifier, GitOid, GitPullHints,
+} from "@gadgets/workshop-shared/gatekeeper";
+import { ProjectGatekeeper, ProjectsAccount, ProjectsVerifier } from "../src/projects.js";
+
+export { default } from "../src/index.js";
+// Named, not `export *`: the pool finds `ctx.exports` by reading this file alone.
+export { GatekeeperVendor, ProjectGatekeeper, ProjectsAccount, ProjectsVerifier } from "../src/index.js";
+
+/**
+ * The gatekeeper, reachable for tests: under the capnweb-validate vite plugin a decorated class is
+ * not registered in `ctx.exports`, and an undecorated subclass is (as
+ * packages/gatekeeper-fastmail/__tests__/worker.ts notes).
+ */
+export class TestProjectGatekeeper extends ProjectGatekeeper {}
+export class TestAccount extends ProjectsAccount {}
+export class TestVerifier extends ProjectsVerifier {}
+
+type ProjectProps = { accountId: string; project: string };
+
+/** The facet's methods these tests call, as plain functions: its RPC stub types each as optional. */
+type ProjectFacet = {
+  verifyObserverAccess(observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[], subresources: string[]):
+    Promise<{ allowedObserverIds: string[] }>;
+  gitPull(oids: GitOid[], options: GitPullHints): Promise<Disposable & {
+    stream(): Promise<ReadableStream<Uint8Array>>;
+    status(): Promise<{ state: string }>;
+  }>;
+};
+
+/** A queue whose git cache records the commits a session advertises. */
+class GitQueue extends RecordingQueue {
+  readonly advertised = new Set<GitOid>();
+
+  async getGitCache() {
+    const advertised = this.advertised;
+    return new (class extends RpcTarget {
+      async advertiseCommit(id: GitOid) {
+        advertised.add(id);
+      }
+    })();
+  }
+}
+
+export class TestProjects extends GatekeeperTestHost<ProjectProps, Cloudflare.Env> {
+  protected gatekeeperClass(props: ProjectProps): DurableObjectClass<Gatekeeper<any>> {
+    return this.ctx.exports.TestProjectGatekeeper({ props });
+  }
+
+  protected newQueue(): RecordingQueue {
+    return new GitQueue();
+  }
+
+  /** The commits the sessions of facet `facetName` have advertised. */
+  advertised(facetName: string): GitOid[] {
+    return [...(this.queue(facetName) as GitQueue).advertised];
+  }
+
+  /**
+   * The resource type account `accountId` binds `url` as, as the Workshop asks before binding it.
+   * Run here, not from the test, because a rejection across a stub the test holds goes unhandled.
+   */
+  async resourceTypeFor(accountId: string, url: string): Promise<Outcome<string | undefined>> {
+    return await outcome(async () =>
+      (await this.ctx.exports.TestAccount({ props: { accountId } }).getGatekeeperClassFor(url)).resource.id);
+  }
+
+  /** Which of the accounts `observers` names may see what facet `facetName` reported as `subresources`. */
+  async verify(
+    facetName: string, props: ProjectProps, observers: { id: string; accountId: string }[], subresources: string[],
+  ): Promise<Outcome<string[]>> {
+    return await outcome(async () => {
+      const gatekeeper = await this.gatekeeper(facetName, props) as unknown as ProjectFacet;
+      const result = await gatekeeper.verifyObserverAccess(observers.map(({ id, accountId }) => ({
+        id,
+        verifier: this.ctx.exports.TestVerifier({ props: { accountId } }) as unknown as Fetcher<GatekeeperUserVerifier>,
+      })), subresources);
+      return result.allowedObserverIds;
+    });
+  }
+
+  /** Pulls `oids` as the workspace does, returning the pack's size, object count and final status. */
+  async pull(facetName: string, props: ProjectProps, oids: GitOid[]): Promise<Outcome<{ bytes: number; objects: number; state: string }>> {
+    return await outcome(async () => {
+      const gatekeeper = await this.gatekeeper(facetName, props) as unknown as ProjectFacet;
+      using transfer = await gatekeeper.gitPull(oids, { type: "commit", commitHistory: { kind: "depth", depth: 1 } });
+      const pack = new Uint8Array(await new Response(await transfer.stream()).arrayBuffer());
+      const objects = new DataView(pack.buffer).getUint32(8);
+      return { bytes: pack.byteLength, objects, state: (await transfer.status()).state };
+    });
+  }
+}

@@ -57,7 +57,10 @@
     "fastmail": { "name": "cfos-exp-gk-fastmail", "vars": { "FASTMAIL_HOOK_DELIVERY": "push" } },
     // Gmail, Docs, Sheets, Slides, Drive, Calendar, Chat, Tasks and BigQuery. Binds upstream's PDF
     // renderer, deployed beside it as cfos-exp-pdf-renderer (workers.pdfRenderer).
-    "google": { "name": "cfos-exp-gk-google" }
+    "google": { "name": "cfos-exp-gk-google" },
+    // packages/gatekeeper-projects: each user's Git projects in Cloudflare Artifacts, browsed from
+    // the Projects page and bound to workspaces read-only. Needs Artifacts > Edit on the deploy token.
+    "projects": { "name": "cfos-exp-gk-projects", "artifacts": { "namespace": "cfos-exp-projects" } }
   },
 
   // This starter deploys Cloudflare Access mode. Cloudflare OS also supports built-in password

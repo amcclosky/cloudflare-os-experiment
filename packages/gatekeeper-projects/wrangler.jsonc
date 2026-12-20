@@ -1,0 +1,30 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "gatekeeper-projects",
+  "main": ".wrangler/validate/src/index.ts",
+  // As upstream's generated configs set them (WORKER_BUNDLE_SETTINGS in
+  // cloudflare-os/scripts/worker-config.ts). Minifying also drops comments, which is what keeps the
+  // bundle within Latin-1.
+  "minify": true,
+  "upload_source_maps": true,
+  "build": {
+    "command": "pnpm exec capnweb-validate build --out .wrangler/validate",
+    "watch_dir": "src"
+  },
+  "compatibility_date": "2026-09-04",
+  "compatibility_flags": ["allow_irrevocable_stub_storage", "nodejs_compat"],
+  // Every user's projects, in one namespace. This one is for local development only: a deployment
+  // names its own in deployment.jsonc (`gatekeepers.projects.artifacts.namespace`).
+  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "gatekeeper-projects-dev" }],
+  "migrations": [
+    {
+      "tag": "v0",
+      "new_sqlite_classes": ["ProjectGatekeeper"]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": { "invocation_logs": false }
+  }
+}
