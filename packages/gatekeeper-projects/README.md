@@ -45,7 +45,8 @@ Projects page. Bound in a workspace, it gives agents a `Project` with:
 Only the account that owns a project can bind it. Every read reports the project as the session's
 subresource, so only its owner may observe what the session read. Every commit a read returns is
 advertised to the workspace's Git cache, and `gitPull` fetches those commits from Artifacts with a
-ten-minute read token, so a worktree can check them out.
+ten-minute read token, so a worktree can check them out. Artifacts serves only the `blob:none` fetch filter, so the
+workspace's other filters are widened to it or dropped, fetching more than asked.
 
 This first version is read-only for agents: every action is refused. People push with `git` and a
 token from the page.

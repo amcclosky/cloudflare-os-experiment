@@ -1,7 +1,9 @@
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { buildGitFetchRequest } from "@gadgets/gatekeeper-kit/git-transport";
 import { failure, unwrap } from "@gadgets/gatekeeper-kit/testing";
 import { ProjectsAppApi } from "../src/app.js";
+import { artifactsPullHints } from "../src/projects.js";
 import { projectSubresource, projectUrl } from "../src/names.js";
 import { ProjectStore } from "../src/store.js";
 import { push } from "./git.js";
@@ -119,6 +121,19 @@ describe("a connected project", () => {
     expect(pulled.state).toBe("complete");
     // The commit, its tree, the src folder and the three files.
     expect(pulled.objects).toBe(6);
+  });
+
+  // Production Artifacts answers 400 to any filter but `blob:none`; the local simulator takes them all.
+  it("asks Artifacts only for the one filter it serves", () => {
+    const oid = "1".repeat(40);
+    const filter = (hints: Parameters<typeof artifactsPullHints>[0]) =>
+      new TextDecoder().decode(buildGitFetchRequest([oid], artifactsPullHints(hints))).match(/filter [^\n]*/)?.[0];
+    const history = { kind: "depth", depth: 1 } as const;
+    expect(filter({ type: "commit", commitHistory: history, filterTreeDepth: 0 })).toBe("filter blob:none");
+    expect(filter({ type: "tree", commitHistory: history, filterTreeDepth: 1, filterBlobSize: 100 })).toBe("filter blob:none");
+    expect(filter({ type: "commit", commitHistory: history, filterBlobSize: 0 })).toBe("filter blob:none");
+    expect(filter({ type: "commit", commitHistory: history, filterBlobSize: 100 })).toBeUndefined();
+    expect(filter({ type: "blob", commitHistory: history, filterTreeDepth: 0 })).toBeUndefined();
   });
 });
 

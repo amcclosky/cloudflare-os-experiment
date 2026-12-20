@@ -288,7 +288,7 @@ export class ProjectGatekeeper extends DurableObject<Cloudflare.Env, ProjectProp
     const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
     using repo = await store.repo(this.ctx.props.project);
     const [info, token] = await Promise.all([repo.info(), repo.createToken("read", PULL_TOKEN_TTL_SECONDS)]);
-    return startGitPull(body => uploadPack(info.remote, token.plaintext, body), oids, options);
+    return startGitPull(body => uploadPack(info.remote, token.plaintext, body), oids, artifactsPullHints(options));
   }
 
   /** Projects are their owner's alone: a collaborator is allowed only if the project is theirs. */
@@ -327,6 +327,18 @@ export class ProjectGatekeeper extends DurableObject<Cloudflare.Env, ProjectProp
   revertAction(_action: number): Promise<void | { message?: string; canRetry?: boolean; restart?: boolean }> {
     throw new Error("Projects submits no actions yet.");
   }
+}
+
+/**
+ * `hints` as Artifacts can serve them. Its upload-pack takes only the `blob:none` filter and
+ * answers 400 to `tree:0` or `blob:limit=<n>`, which the kit would send for a tree depth or a
+ * nonzero blob size. Hints are advisory, so any tree filter becomes no blobs (extra trees, no
+ * blobs, as the hint wanted) and a size limit becomes no filter (extra blobs).
+ */
+export function artifactsPullHints(hints: GitPullHints): GitPullHints {
+  const { filterTreeDepth, filterBlobSize, ...rest } = hints;
+  const noBlobs = filterTreeDepth !== undefined || filterBlobSize === 0;
+  return noBlobs && hints.type !== "blob" ? { ...rest, filterBlobSize: 0 } : rest;
 }
 
 /** POSTs a Git protocol v2 `upload-pack` request to `remote`, refusing anything but a Git answer. */
