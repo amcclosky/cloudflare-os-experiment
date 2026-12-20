@@ -3,7 +3,8 @@
  *
  * Use `listBranches()`, `listTags()`, `listCommits()`, `resolveRef()` or `getCommit()` to find
  * commit ids, then mount a commit as a worktree (see the `createWorktree` tool) to work with its
- * files. `listFiles()` and `readFile()` read a few files without mounting one.
+ * files. `listFiles()` and `readFile()` read a few files without mounting one. Commit in the
+ * worktree, then `push()` the commit to a branch.
  *
  * A `ref` is a branch name, a tag name, or a full 40-character commit id. Leaving it out means
  * the default branch.
@@ -48,6 +49,26 @@ export interface Project {
    * for a file over 1 MiB; mount a worktree for those.
    */
   readFile(path: string, ref?: string): Promise<string>;
+
+  /**
+   * Asks the user to approve setting `branch` to `commitId`, a full commit id from a worktree's
+   * commit, creating the branch if the project lacks it. Returns once the push is queued; your turn
+   * then waits for the user, and reads show the push only after it is approved. The user may have
+   * pushes to branches other than the default one approved automatically.
+   *
+   * A push must keep every commit the branch has: `commitId` must descend from the branch's head
+   * (read it again and rebase onto it if not). `options.force` replaces the branch's commits instead,
+   * which, like a push to the default branch, a person always reviews. Does nothing when the branch
+   * is already at `commitId`. The push fails if the branch moves before it is approved.
+   */
+  push(branch: string, commitId: string, options?: { force?: boolean }): Promise<void>;
+
+  /**
+   * Asks the user to approve deleting `branch`, which a person always reviews. Throws for the
+   * default branch, or a branch the project doesn't have. Fails if the branch moves before the
+   * delete is approved.
+   */
+  deleteBranch(branch: string): Promise<void>;
 }
 
 export type ProjectMetadata = {

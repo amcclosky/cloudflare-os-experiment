@@ -5,7 +5,8 @@
 //   Worker's Artifacts binding reaches the namespace, and the account's prefix scopes it.
 // - `ProjectsAccount.startAppUi()` is the Projects page in the sidebar (`app.ts`).
 // - A project is a resource a workspace connects, `<BASE_URL>/<project>`: `ProjectGatekeeper` is
-//   its facet, and its session (`ProjectSessionImpl`) is the read-only `Project` of `types.d.ts`.
+//   its facet, and its session (`ProjectSessionImpl`) is the `Project` of `types.d.ts`: reads, and
+//   pushes and branch deletes submitted for approval (`actions.ts`).
 
 import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
@@ -14,13 +15,16 @@ import type {
   ActionKind,
   AgentCatalog,
   AppUiContext,
+  ApplyActionsResult,
   ApprovalQueue,
+  BranchView,
   Gatekeeper,
   GatekeeperConnectCallback,
   GatekeeperConnectOptions,
   GatekeeperUiFrame,
   GatekeeperUser,
   GatekeeperUserVerifier,
+  GitCache,
   GitOid,
   GitPullHints,
   GitPullTransfer,
@@ -30,9 +34,12 @@ import type {
   VendorDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
 import { resourceTypeUrlPattern, workerVersionTag } from "@gadgets/workshop-shared/gatekeeper";
-import { advertiseCommits } from "@gadgets/gatekeeper-kit/git-objects";
+import { ActionJournal, type ActionSession, type BoundActionSet } from "@gadgets/gatekeeper-kit/actions";
+import { advertiseCommits, isCommitOid } from "@gadgets/gatekeeper-kit/git-objects";
+import { ZERO_OID, simulateBranchHead, validateBranchName } from "@gadgets/gatekeeper-kit/git-transport";
 import { startGitPull } from "@gadgets/gatekeeper-kit/git-pull-transfer";
 import type { ArtifactCommit } from "@cloudflare/artifacts";
+import { actions, type ProjectAction, type ProjectActionHost, type ProjectActions } from "./actions.js";
 import { ProjectsAppApi } from "./app.js";
 import type { ProjectsConfiguratorRpc } from "./configurator/projects-configurator-types.js";
 import { parseProjectUrl, projectSubresource, projectUrl, projectUrlPattern } from "./names.js";
@@ -81,6 +88,8 @@ const MAX_COMMIT_PAGE = 100;
 const MAX_READ_BYTES = 1024 * 1024;
 /** How long a read token for fetching lasts; one is made for each pull. */
 const PULL_TOKEN_TTL_SECONDS = 600;
+/** How long the write token an approved push or delete makes lasts. It is revoked once it is used. */
+const PUSH_TOKEN_TTL_SECONDS = 600;
 
 // -----------------------------------------------------------------------------------------------
 // Vendor
@@ -252,6 +261,30 @@ type ProjectProps = { accountId: string; project: string };
 
 @validateRpc()
 export class ProjectGatekeeper extends DurableObject<Cloudflare.Env, ProjectProps> implements Gatekeeper<Project> {
+  readonly #journal = new ActionJournal<ProjectAction>(this.ctx.storage.kv, { namespace: "actions" });
+
+  // What apply handlers may do. A plain object, not this class: its stub is the overseer's.
+  readonly #host: ProjectActionHost = {
+    head: async branch => {
+      const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+      return (await store.loaders.refs(store.target(this.ctx.props.project))).branches
+        .find(ref => ref.name === branch)?.hash ?? null;
+    },
+    receivePack: async body => {
+      const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+      using repo = await store.repo(this.ctx.props.project);
+      const [info, token] = await Promise.all([repo.info(), repo.createToken("write", PUSH_TOKEN_TTL_SECONDS)]);
+      try {
+        return await receivePack(info.remote, token.plaintext, body);
+      } finally {
+        // A write token left active would be listed on the Projects page as one its owner made.
+        await repo.revokeToken(token.id).catch(() => {});
+      }
+    },
+  };
+
+  readonly #actions: BoundActionSet<ProjectActions> = actions.bind(this.#journal, this.#host);
+
   async describe(): Promise<ResourceDescription> {
     return {
       url: projectUrl(baseUrl(this.env), this.ctx.props.project),
@@ -266,14 +299,19 @@ export class ProjectGatekeeper extends DurableObject<Cloudflare.Env, ProjectProp
     return TYPES_CODE;
   }
 
-  /** Nothing to auto-approve: a session submits no actions. */
   async getAutoApprovableActions(): Promise<ActionKind[]> {
-    return [];
+    return this.#actions.autoApprovableKinds();
   }
 
-  async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<Project> {
-    const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
-    return new ProjectSessionImpl(approvalQueue.dup(), store, this.ctx.props.project);
+  async startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<Project> {
+    const queue = approvalQueue.dup();
+    try {
+      const store = await ProjectStore.open(this.env, this.ctx.props.accountId);
+      return new ProjectSessionImpl(queue, store, this.ctx.props.project, await this.#actions.session(queue, branch));
+    } catch (error) {
+      queue[Symbol.dispose]();
+      throw error;
+    }
   }
 
   async getAgentCatalog(): Promise<AgentCatalog | null> {
@@ -316,16 +354,21 @@ export class ProjectGatekeeper extends DurableObject<Cloudflare.Env, ProjectProp
 
   async removeObserver(_id: string): Promise<void> {}
 
-  applyAction(_action: number): Promise<void> {
-    throw new Error("Projects submits no actions yet.");
+  async applyActions(branch: BranchView, actionIds: number[], cache: RpcStub<GitCache>): Promise<ApplyActionsResult> {
+    return await this.#actions.applyList(branch, actionIds, { gitCache: cache });
   }
 
-  rejectAction(_action: number): Promise<void> {
-    throw new Error("Projects submits no actions yet.");
+  stageActions(branch: BranchView, actionIds: number[]): Promise<void> {
+    return this.#actions.stageList(branch, actionIds);
   }
 
-  revertAction(_action: number): Promise<void | { message?: string; canRetry?: boolean; restart?: boolean }> {
-    throw new Error("Projects submits no actions yet.");
+  rejectAction(action: number) {
+    return this.#actions.rejectAction(action);
+  }
+
+  /** No action is described as revertible, so the Workshop never asks. */
+  revertAction(action: number): Promise<void> {
+    throw new Error(`Project pushes and branch deletes can't be reverted (${action}).`);
   }
 }
 
@@ -339,6 +382,26 @@ export function artifactsPullHints(hints: GitPullHints): GitPullHints {
   const { filterTreeDepth, filterBlobSize, ...rest } = hints;
   const noBlobs = filterTreeDepth !== undefined || filterBlobSize === 0;
   return noBlobs && hints.type !== "blob" ? { ...rest, filterBlobSize: 0 } : rest;
+}
+
+/** POSTs a `receive-pack` request to `remote`, refusing anything but a Git answer. */
+async function receivePack(remote: string, token: string, body: ReadableStream<Uint8Array>): Promise<Response> {
+  const response = await fetch(`${remote}/git-receive-pack`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-git-receive-pack-request",
+      Accept: "application/x-git-receive-pack-result",
+      Authorization: `Bearer ${token}`,
+    },
+    body,
+    redirect: "manual",
+  });
+  const type = response.headers.get("content-type") ?? "";
+  if (!response.ok || !type.startsWith("application/x-git-receive-pack-result")) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`git push to Artifacts failed: HTTP ${response.status}`);
+  }
+  return response;
 }
 
 /** POSTs a Git protocol v2 `upload-pack` request to `remote`, refusing anything but a Git answer. */
@@ -371,13 +434,15 @@ class ProjectSessionImpl extends RpcTarget implements Project {
   readonly #store: ProjectStore;
   readonly #project: string;
   readonly #repo: string;
+  readonly #actions: ActionSession<ProjectActions>;
 
-  constructor(queue: RpcStub<ApprovalQueue>, store: ProjectStore, project: string) {
+  constructor(queue: RpcStub<ApprovalQueue>, store: ProjectStore, project: string, actions: ActionSession<ProjectActions>) {
     super();
     this.#queue = queue;
     this.#store = store;
     this.#project = project;
     this.#repo = store.repoName(project);
+    this.#actions = actions;
   }
 
   [Symbol.dispose](): void {
@@ -467,6 +532,53 @@ class ProjectSessionImpl extends RpcTarget implements Project {
     if (file.size > MAX_READ_BYTES) throw new Error(`${path} is over 1 MiB; mount a worktree to read it.`);
     await this.#observe("Read file", `Read ${path} at ${ref || "the default branch"}.`);
     return file.file.contents;
+  }
+
+  async push(branch: string, commitId: string, options: { force?: boolean } = {}): Promise<void> {
+    validateBranchName(branch);
+    if (!isCommitOid(commitId)) {
+      throw new Error(`push() takes a full 40-character commit id, not ${JSON.stringify(commitId)}.`);
+    }
+    const refs = await this.#refs();
+    const head = this.#queuedHead(branch, refs.branches.find(ref => ref.name === branch)?.hash ?? null);
+    if (head === commitId) return;
+    let review: "default branch" | "overwrite" | undefined;
+    if (head !== null) {
+      using cache = await this.#queue.getGitCache();
+      if (!await cache.isAncestor(head, commitId)) {
+        if (!options.force) {
+          throw new Error(`Branch ${branch} is at ${head}, which ${commitId} doesn't include, so this push ` +
+            `would drop commits from it. Pull the branch's head and rebase onto it, or pass { force: true } ` +
+            `to replace the branch.`);
+        }
+        review = "overwrite";
+      }
+    }
+    // An empty project's first push makes its branch the default one.
+    if (!review && (branch === (refs.defaultBranch ?? (await this.#store.get(this.#project)).default_branch))) {
+      review = "default branch";
+    }
+    await this.#actions.submit(review ? "pushReviewed" : "push",
+      { branch, expectedOldSha: head ?? ZERO_OID, newSha: commitId, ...(review ? { review } : {}) });
+  }
+
+  async deleteBranch(branch: string): Promise<void> {
+    validateBranchName(branch);
+    const refs = await this.#refs();
+    const head = this.#queuedHead(branch, refs.branches.find(ref => ref.name === branch)?.hash ?? null);
+    if (head === null) throw new Error(`The project has no branch ${branch}.`);
+    if (branch === refs.defaultBranch) throw new Error(`${branch} is the project's default branch, which can't be deleted.`);
+    await this.#actions.submit("deleteBranch", { branch, expectedOldSha: head });
+  }
+
+  /**
+   * `branch`'s head once the pushes and deletes queued on it apply, from `realHead`: what the next
+   * one expects to find there.
+   */
+  #queuedHead(branch: string, realHead: GitOid | null): GitOid | null {
+    const updates = this.#actions.undecided().flatMap(({ action }) => action.payload.branch !== branch ? []
+      : [{ expectedOldSha: action.payload.expectedOldSha, newSha: "newSha" in action.payload ? action.payload.newSha : ZERO_OID }]);
+    return simulateBranchHead(realHead, updates);
   }
 
   #refs() {

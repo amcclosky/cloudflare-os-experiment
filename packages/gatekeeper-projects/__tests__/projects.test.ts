@@ -6,7 +6,7 @@ import { ProjectsAppApi } from "../src/app.js";
 import { artifactsPullHints } from "../src/projects.js";
 import { projectSubresource, projectUrl } from "../src/names.js";
 import { ProjectStore } from "../src/store.js";
-import { push } from "./git.js";
+import { commitObjects, pack, push } from "./git.js";
 
 const BASE = "https://os.example.com/gatekeeper/projects";
 
@@ -134,6 +134,67 @@ describe("a connected project", () => {
     expect(filter({ type: "commit", commitHistory: history, filterBlobSize: 0 })).toBe("filter blob:none");
     expect(filter({ type: "commit", commitHistory: history, filterBlobSize: 100 })).toBeUndefined();
     expect(filter({ type: "blob", commitHistory: history, filterTreeDepth: 0 })).toBeUndefined();
+  });
+});
+
+describe("pushing and deleting branches", () => {
+  it("queues them for approval, auto-approvable only for a push that keeps commits off the default branch", async () => {
+    const a = await projectWithHistory("site");
+    const host = env.TEST_PROJECTS.getByName("push");
+    const props = { accountId: a.accountId, project: "site" };
+    // A commit on main, as a worktree would make it: it doesn't descend from feature.
+    const objects = await commitObjects(
+      { "README.md": "# Site\n", "src/index.ts": "export const answer = 43;\n" }, "Answer again", a.main, 1_700_000_200);
+    const next = objects.at(-1)!.id;
+    await host.addCommit("site", next, [a.main], await pack(objects));
+    await host.addCommit("site", a.main, [], new Uint8Array());
+    await host.addCommit("site", a.feature, [a.main], new Uint8Array());
+    const page = new ProjectsAppApi(a.store);
+    const tokens = (await page.listTokens("site")).length;
+
+    unwrap(await host.run("site", props, [["push", "topic", next]]));
+    unwrap(await host.run("site", props, [["push", "main", next]]));
+    expect(failure(await host.run("site", props, [["push", "feature", next]]))).toMatch(/drop commits/);
+    unwrap(await host.run("site", props, [["push", "feature", next, { force: true }]]));
+    expect(failure(await host.run("site", props, [["deleteBranch", "main"]]))).toMatch(/default branch/);
+    expect(failure(await host.run("site", props, [["deleteBranch", "nope"]]))).toMatch(/no branch nope/);
+    // Queued behind the forced push, the delete expects the branch where that push leaves it.
+    unwrap(await host.run("site", props, [["deleteBranch", "feature"]]));
+    // A push of the commit a queued push already sets the branch to is nothing to approve.
+    unwrap(await host.run("site", props, [["push", "topic", next]]));
+
+    const { submitted } = await host.queueLog("site");
+    const short = next.slice(0, 12);
+    expect(submitted.map(({ description: d }) => [d.title, d.autoApprovable, d.actionKind?.tag, d.awaitDecision]))
+      .toEqual([
+        [`Push ${short} to topic`, true, "projects.push", true],
+        [`Push ${short} to main`, false, "projects.push", true],
+        [`Push ${short} to feature`, false, "projects.push", true],
+        ["Delete branch feature", false, "projects.deleteBranch", true],
+      ]);
+    expect(submitted[0]!.description.pushedCommits).toEqual([next]);
+    expect(JSON.stringify(submitted[3]!.description.fields)).toContain(next);
+    const [topic, main, forced, deletion] = submitted.map(({ actionId }) => actionId);
+
+    expect(unwrap(await host.apply("site", props, [topic!, main!])).applied).toEqual([topic, main]);
+    const heads = async () => Object.fromEntries((await page.refs("site")).branches.map(ref => [ref.name, ref.hash]));
+    expect(await heads()).toEqual({ feature: a.feature, main: next, topic: next });
+
+    // Rejecting the forced push leaves feature where it was, so the delete queued behind it is stale.
+    unwrap(await host.rejectAction("site", props, forced!));
+    const stale = unwrap(await host.apply("site", props, [deletion!]));
+    expect(stale.applied).toEqual([]);
+    expect(stale.failed).toMatchObject({ action: deletion, retryable: false });
+    expect(stale.failed!.message).toMatch(/moved/);
+    expect((await heads()).feature).toBe(a.feature);
+
+    unwrap(await host.run("site", props, [["deleteBranch", "feature"]]));
+    const again = (await host.queueLog("site")).submitted.at(-1)!;
+    expect(JSON.stringify(again.description.fields)).toContain(a.feature);
+    expect(unwrap(await host.apply("site", props, [again.actionId])).applied).toEqual([again.actionId]);
+    expect(await heads()).toEqual({ main: next, topic: next });
+    // The write tokens applying made are revoked, so the page lists only the ones people made.
+    expect((await page.listTokens("site")).length).toBe(tokens);
   });
 });
 

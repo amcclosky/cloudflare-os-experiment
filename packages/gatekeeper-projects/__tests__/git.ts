@@ -54,7 +54,7 @@ async function writeTree(files: Files, objects: GitObject[]): Promise<string> {
 }
 
 /** A version 2 pack holding `objects`, none of them deltas. */
-async function pack(objects: GitObject[]): Promise<Uint8Array> {
+export async function pack(objects: GitObject[]): Promise<Uint8Array> {
   const parts: Uint8Array[] = [new Uint8Array([0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2, ...u32(objects.length)])];
   for (const { type, body } of objects) {
     let size = body.byteLength;

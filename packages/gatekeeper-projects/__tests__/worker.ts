@@ -2,10 +2,10 @@
 // which reaches a project's gatekeeper as the overseer does: as a facet, with a queue that records
 // what its sessions observe and which commits they advertise.
 
-import { RpcTarget } from "cloudflare:workers";
+import { RpcStub, RpcTarget } from "cloudflare:workers";
 import { GatekeeperTestHost, RecordingQueue, outcome, type Outcome } from "@gadgets/gatekeeper-kit/testing";
 import type {
-  Gatekeeper, GatekeeperUserVerifier, GitOid, GitPullHints,
+  ApplyActionsResult, BranchView, Gatekeeper, GatekeeperUserVerifier, GitCache, GitOid, GitPullHints,
 } from "@gadgets/workshop-shared/gatekeeper";
 import { ProjectGatekeeper, ProjectsAccount, ProjectsVerifier } from "../src/projects.js";
 
@@ -28,21 +28,51 @@ type ProjectProps = { accountId: string; project: string };
 type ProjectFacet = {
   verifyObserverAccess(observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[], subresources: string[]):
     Promise<{ allowedObserverIds: string[] }>;
+  applyActions(branch: BranchView, actions: number[], cache: RpcStub<GitCache>): Promise<ApplyActionsResult>;
   gitPull(oids: GitOid[], options: GitPullHints): Promise<Disposable & {
     stream(): Promise<ReadableStream<Uint8Array>>;
     status(): Promise<{ state: string }>;
   }>;
 };
 
-/** A queue whose git cache records the commits a session advertises. */
+/**
+ * A queue whose git cache records the commits a session advertises, and stands in for the
+ * workspace's cache of the commits a test made: their parents, for `isAncestor()`, and a pack of
+ * each, which `buildPack()` gives for an action that pushes it.
+ */
 class GitQueue extends RecordingQueue {
   readonly advertised = new Set<GitOid>();
+  readonly parents = new Map<GitOid, GitOid[]>();
+  readonly packs = new Map<GitOid, Uint8Array>();
 
   async getGitCache() {
-    const advertised = this.advertised;
+    return this.gitCache();
+  }
+
+  gitCache() {
+    const queue = this;
     return new (class extends RpcTarget {
       async advertiseCommit(id: GitOid) {
-        advertised.add(id);
+        queue.advertised.add(id);
+      }
+
+      async isAncestor(ancestor: GitOid, descendant: GitOid): Promise<boolean> {
+        if (!queue.parents.has(descendant)) throw new Error(`${descendant} is not in the cache.`);
+        const seen = new Set<GitOid>();
+        const walk = [descendant];
+        while (walk.length > 0) {
+          const id = walk.pop()!;
+          if (id === ancestor) return true;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          walk.push(...(queue.parents.get(id) ?? []));
+        }
+        return false;
+      }
+
+      async buildPack(actions: number[]): Promise<ReadableStream<Uint8Array>> {
+        const [commit] = queue.submitted.find(({ actionId }) => actionId === actions[0])!.description.pushedCommits!;
+        return new Response(queue.packs.get(commit!)).body!;
       }
     })();
   }
@@ -55,6 +85,25 @@ export class TestProjects extends GatekeeperTestHost<ProjectProps, Cloudflare.En
 
   protected newQueue(): RecordingQueue {
     return new GitQueue();
+  }
+
+  /** Puts a commit in the cache the facet's sessions and applies see, with `pack` holding it. */
+  addCommit(facetName: string, commit: GitOid, parents: GitOid[], pack: Uint8Array): void {
+    const queue = this.queue(facetName) as GitQueue;
+    queue.parents.set(commit, parents);
+    queue.packs.set(commit, pack);
+  }
+
+  /** Applies approved actions as the Workshop does, with the cache `addCommit()` filled. */
+  async apply(facetName: string, props: ProjectProps, actions: number[]): Promise<Outcome<ApplyActionsResult>> {
+    return await outcome(async () => {
+      const queue = this.queue(facetName) as GitQueue;
+      const gatekeeper = await this.gatekeeper(facetName, props) as unknown as ProjectFacet;
+      using cache = new RpcStub(queue.gitCache()) as unknown as RpcStub<GitCache>;
+      const result = await gatekeeper.applyActions({ branch: null }, actions, cache);
+      queue.recordApply(actions, result);
+      return result;
+    });
   }
 
   /** The commits the sessions of facet `facetName` have advertised. */

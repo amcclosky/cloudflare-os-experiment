@@ -5,7 +5,8 @@ A sidebar page, **Projects**, lists the signed-in user's projects and lets them 
 much as GitHub does: files, branches and tags, history, single commits with their diffs, and
 comparisons between refs. From the same page a user creates, imports, forks and deletes projects,
 and gets a `git clone` command with a day-long write token. A workspace connects to a project as it
-connects to a GitHub repository, and its agents read it through `src/types.d.ts`.
+connects to a GitHub repository: its agents read it, and push to it once the user approves,
+through `src/types.d.ts`.
 
 `cf-os` deploys it as the optional Gatekeeper `projects` when `deployment.jsonc` selects it under
 `gatekeepers`, with the Artifacts namespace it uses (see `docs/customization.md#optional-gatekeepers`):
@@ -48,8 +49,28 @@ advertised to the workspace's Git cache, and `gitPull` fetches those commits fro
 ten-minute read token, so a worktree can check them out. Artifacts serves only the `blob:none` fetch filter, so the
 workspace's other filters are widened to it or dropped, fetching more than asked.
 
-This first version is read-only for agents: every action is refused. People push with `git` and a
-token from the page.
+## Pushes and branch deletes
+
+An agent commits in a worktree and calls `push(branch, commitId)`, or `deleteBranch(branch)`. Each
+is an action the user approves (`src/actions.ts`):
+
+| Action | Approved without review in Auto mode |
+| --- | --- |
+| A push that keeps every commit of a branch other than the default one, or creates one | Yes |
+| A push to the default branch, which an empty project's first push makes | No: a governance gate |
+| A forced push, which drops commits the branch has | No: it removes content |
+| A branch delete | No: it removes content |
+
+A push that would drop commits is refused unless it passes `{ force: true }`; one whose commit the
+branch already has is not queued. The default branch can't be deleted. Each action binds the
+branch's head when it is queued, after the pushes and deletes already queued on it, and applies
+through receive-pack's compare-and-swap against that head, so one whose branch moved in between
+fails instead of overwriting it. Applying makes a ten-minute write token and revokes it once it is
+used.
+
+Pushes aren't simulated: reads go to Artifacts, which has a pushed commit only once it is approved.
+So every action is `await-decision`, and the agent's turn waits for the user. None can be reverted
+from the Workshop. People can also push with `git` and a token from the page.
 
 ## Developing
 
