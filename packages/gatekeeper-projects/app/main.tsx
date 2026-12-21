@@ -50,12 +50,20 @@ document.addEventListener("keydown", (event) => {
  * before the frame shrank, as a dialog's first field does when the dialog opens, is then below the
  * strip, and Safari doesn't scroll it back. So when the frame shrinks, bring the focused field into
  * view (the sheet scrolls as a whole in a frame that short; see styles.css).
+ *
+ * On a phone the frame resizes several times while the keyboard slides, and Safari scrolls the
+ * field itself as it goes. Scrolling on every step fights Safari and makes the sheet jump, so this
+ * waits until the frame has stopped resizing, and scrolls only a field that is still out of view.
  */
+let resizeSettle: ReturnType<typeof setTimeout> | undefined;
 window.addEventListener("resize", () => {
-  const field = document.activeElement;
-  if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
-    requestAnimationFrame(() => field.scrollIntoView({ block: "nearest" }));
-  }
+  clearTimeout(resizeSettle);
+  resizeSettle = setTimeout(() => {
+    const field = document.activeElement;
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return;
+    const { top, bottom } = field.getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight) field.scrollIntoView({ block: "nearest" });
+  }, 150);
 });
 
 const element = document.getElementById("root");
