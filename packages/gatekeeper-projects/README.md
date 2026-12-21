@@ -68,9 +68,13 @@ through receive-pack's compare-and-swap against that head, so one whose branch m
 fails instead of overwriting it. Applying makes a ten-minute write token and revokes it once it is
 used.
 
-Pushes aren't simulated: reads go to Artifacts, which has a pushed commit only once it is approved.
-So every action is `await-decision`, and the agent's turn waits for the user. None can be reverted
-from the Workshop. People can also push with `git` and a token from the page.
+Reads show every queued push and delete as if it had landed, so the agent keeps working while the
+user decides: a branch reads at the head its queued actions leave it at, a deleted one is left out,
+and a queued commit's history, files and diffs are read from the workspace's Git cache
+(`src/simulation.ts`) until Artifacts has them. A comparison involving a queued commit follows first
+parents to its merge base, at most 250 commits back. A commit read from the cache is never
+advertised, since Artifacts can't serve it yet. Rejecting an action puts the branch back. None can
+be reverted from the Workshop. People can also push with `git` and a token from the page.
 
 ## Developing
 

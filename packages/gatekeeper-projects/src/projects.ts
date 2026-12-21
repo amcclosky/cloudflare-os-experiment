@@ -35,7 +35,7 @@ import type {
 } from "@gadgets/workshop-shared/gatekeeper";
 import { resourceTypeUrlPattern, workerVersionTag } from "@gadgets/workshop-shared/gatekeeper";
 import { ActionJournal, type ActionSession, type BoundActionSet } from "@gadgets/gatekeeper-kit/actions";
-import { advertiseCommits, isCommitOid } from "@gadgets/gatekeeper-kit/git-objects";
+import { advertiseCommits, isCommitOid, type ParsedGitCommit } from "@gadgets/gatekeeper-kit/git-objects";
 import { ZERO_OID, simulateBranchHead, validateBranchName } from "@gadgets/gatekeeper-kit/git-transport";
 import { startGitPull } from "@gadgets/gatekeeper-kit/git-pull-transfer";
 import type { ArtifactCommit } from "@cloudflare/artifacts";
@@ -43,6 +43,7 @@ import { actions, type ProjectAction, type ProjectActionHost, type ProjectAction
 import { ProjectsAppApi } from "./app.js";
 import type { ProjectsConfiguratorRpc } from "./configurator/projects-configurator-types.js";
 import { parseProjectUrl, projectSubresource, projectUrl, projectUrlPattern } from "./names.js";
+import { cachedCommit, diffTrees, entryAt, listFolder, patchOf, projectCommit, readBlob } from "./simulation.js";
 import { ProjectStore } from "./store.js";
 import type {
   Project,
@@ -88,6 +89,8 @@ const MAX_COMMIT_PAGE = 100;
 const MAX_READ_BYTES = 1024 * 1024;
 /** How long a read token for fetching lasts; one is made for each pull. */
 const PULL_TOKEN_TTL_SECONDS = 600;
+/** How far back `compare()` looks for a merge base when a side is a queued push. */
+const MAX_COMPARE_WALK = 250;
 /** How long the write token an approved push or delete makes lasts. It is revoked once it is used. */
 const PUSH_TOKEN_TTL_SECONDS = 600;
 
@@ -463,9 +466,17 @@ class ProjectSessionImpl extends RpcTarget implements Project {
     };
   }
 
+  /** Every branch, at the head its queued pushes and deletes leave it at. */
   async listBranches(): Promise<ProjectRef[]> {
-    const refs = (await this.#refs()).branches.map(ref => ({ name: ref.name, commit: ref.hash }));
-    await this.#observe("List branches", "Listed the project's branches.", refs.map(ref => ref.commit));
+    const real = (await this.#refs()).branches;
+    const names = new Set([...real.map(ref => ref.name), ...this.#actions.pending().map(({ action }) => action.payload.branch)]);
+    const refs = [...names].flatMap(name => {
+      const head = this.#queuedHead(name, real.find(ref => ref.name === name)?.hash ?? null);
+      return head === null ? [] : [{ name, commit: head }];
+    }).toSorted((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    // A queued head isn't Artifacts' to serve yet, so only the heads Artifacts has are advertised.
+    await this.#observe("List branches", "Listed the project's branches.",
+      refs.filter(ref => real.some(branch => branch.hash === ref.commit && branch.name === ref.name)).map(ref => ref.commit));
     return refs;
   }
 
@@ -476,62 +487,106 @@ class ProjectSessionImpl extends RpcTarget implements Project {
   }
 
   async resolveRef(ref?: string): Promise<string> {
-    const commit = await this.#head(ref);
-    await this.#observe("Resolve ref", `Resolved ${ref || "the default branch"} to a commit.`, [commit.hash]);
-    return commit.hash;
+    const resolved = await this.#resolve(ref);
+    await this.#observe("Resolve ref", `Resolved ${ref || "the default branch"} to a commit.`, resolved.local ? [] : [resolved.id]);
+    return resolved.id;
   }
 
   async getCommit(ref?: string): Promise<ProjectCommit> {
-    const commit = commitFromMetadata(await this.#head(ref));
-    await this.#observe("Read commit", `Read commit ${commit.id}.`, [commit.id, ...commit.parents]);
+    const resolved = await this.#resolve(ref);
+    const commit = resolved.local ? projectCommit(resolved.id, resolved.local) : commitFromMetadata(resolved.remote);
+    await this.#observe("Read commit", `Read commit ${commit.id}.`, resolved.local ? [] : [commit.id, ...commit.parents]);
     return commit;
   }
 
   async listCommits(options: ProjectCommitFilter = {}): Promise<ProjectCommit[]> {
     const limit = Math.min(Math.max(Math.trunc(options.limit ?? 30), 1), MAX_COMMIT_PAGE);
     const offset = Math.max(Math.trunc(options.offset ?? 0), 0);
-    using repo = await this.#store.repo(this.#project);
-    const commits = (await repo.log({ ...(options.ref ? { ref: options.ref } : {}), limit, offset }))
-      .map(commitFromMetadata);
+    const resolved = await this.#resolve(options.ref);
+    // The commits only the workspace cache has come first: those a queued push sends.
+    const local = resolved.local ? await this.#localChain(resolved, offset + limit) : { commits: [], next: undefined };
+    let remote: ProjectCommit[] = [];
+    const wanted = offset + limit - Math.max(local.commits.length, offset);
+    if (wanted > 0 && (!resolved.local || local.next !== undefined)) {
+      using repo = await this.#store.repo(this.#project);
+      const from = resolved.local ? local.next : options.ref;
+      remote = (await repo.log({ ...(from ? { ref: from } : {}), limit: wanted, offset: Math.max(offset - local.commits.length, 0) }))
+        .map(commitFromMetadata);
+    }
+    const commits = [...local.commits.slice(offset), ...remote].slice(0, limit);
     await this.#observe("List commits", `Listed ${commits.length} commits of ${options.ref || "the default branch"}.`,
-      commits.flatMap(commit => [commit.id, ...commit.parents]));
+      remote.flatMap(commit => [commit.id, ...commit.parents]));
     return commits;
   }
 
   async compare(base: string, head: string): Promise<ProjectComparison> {
-    const diff = await this.#store.loaders.compare({ ...this.#store.target(this.#project), base, head, mode: "branch" });
+    const [from, to] = await Promise.all([this.#resolve(base), this.#resolve(head)]);
+    if (!from.local && !to.local) return await this.#compareInArtifacts(base, head);
+    using cache = await this.#queue.getGitCache();
+    // Merge base: the newest commit on head's first-parent line that base's line has.
+    const [baseLine, headLine] = await Promise.all([this.#firstParentLine(from), this.#firstParentLine(to)]);
+    const onBase = new Set(baseLine.commits.map(commit => commit.id));
+    const at = headLine.commits.findIndex(commit => onBase.has(commit.id));
+    if (at === -1) {
+      throw new Error(`${head} and ${base} have no commit in common within their last ${MAX_COMPARE_WALK} commits.`);
+    }
+    const mergeBase = headLine.commits[at]!;
+    // A merge base Artifacts has reaches the cache once it is advertised; a queued one is there already.
+    const remoteBase = at >= headLine.local;
+    if (remoteBase) await advertiseCommits(cache, [mergeBase.id]);
+    const [baseCommit, headCommit] = await Promise.all([mergeBase.id, to.id].map(id => cachedCommit(cache, id)));
+    if (!baseCommit || !headCommit) throw new Error(`Couldn't read ${!baseCommit ? mergeBase.id : to.id} from the workspace's Git cache.`);
+    const files = await diffTrees(cache, baseCommit.tree, headCommit.tree);
     const result: ProjectComparison = {
-      mergeBase: commitFromSdk(diff.mergeBase ?? diff.base),
-      head: commitFromSdk(diff.head),
-      commits: (diff.commits ?? []).map(commitFromSdk),
-      files: diff.files.map(file => ({
-        path: file.path,
-        ...(file.oldPath ? { oldPath: file.oldPath } : {}),
-        status: file.status,
-        additions: file.additions,
-        deletions: file.deletions,
-        patch: file.patch,
+      mergeBase,
+      head: headLine.commits[0]!,
+      commits: headLine.commits.slice(0, at).toReversed(),
+      files: files.map(file => ({
+        path: file.path, status: file.status === "removed" ? "deleted" : file.status, additions: file.additions, deletions: file.deletions, patch: patchOf(file),
       })),
-      truncated: diff.truncated,
+      truncated: false,
     };
-    await this.#observe("Compare refs", `Compared ${head} with ${base}.`,
-      [result.mergeBase.id, result.head.id, ...result.commits.map(commit => commit.id)]);
+    await this.#observe("Compare refs", `Compared ${head} with ${base}.`, remoteBase ? [mergeBase.id] : []);
     return result;
   }
 
   async listFiles(path = "", ref = ""): Promise<ProjectFileEntry[]> {
-    const entries = await this.#store.loaders.tree({ ...this.#store.target(this.#project), ref, path });
+    const resolved = await this.#resolve(ref);
+    let entries: ProjectFileEntry[];
+    if (resolved.local) {
+      using cache = await this.#queue.getGitCache();
+      const folder = await entryAt(cache, resolved.local.tree, path);
+      if (!folder || folder.mode !== "40000") throw new Error(`${path} isn't a folder at ${ref || "the default branch"}.`);
+      entries = await listFolder(cache, folder.oid);
+    } else {
+      entries = (await this.#store.loaders.tree({ ...this.#store.target(this.#project), ref, path }))
+        .map(entry => ({ name: entry.name, type: ENTRY_TYPES[entry.type] }));
+    }
     await this.#observe("List files", `Listed ${path || "the root folder"} at ${ref || "the default branch"}.`);
-    return entries.map(entry => ({ name: entry.name, type: ENTRY_TYPES[entry.type] }));
+    return entries;
   }
 
   async readFile(path: string, ref = ""): Promise<string> {
     if (!path) throw new Error("Name the file to read.");
-    const file = await this.#store.loaders.file({ ...this.#store.target(this.#project), ref, path });
-    if (file.isBinary) throw new Error(`${path} is a binary file; mount a worktree to read it.`);
-    if (file.size > MAX_READ_BYTES) throw new Error(`${path} is over 1 MiB; mount a worktree to read it.`);
+    const resolved = await this.#resolve(ref);
+    let contents: string;
+    if (resolved.local) {
+      using cache = await this.#queue.getGitCache();
+      const entry = await entryAt(cache, resolved.local.tree, path);
+      if (!entry || entry.mode === "40000") throw new Error(`${path} isn't a file at ${ref || "the default branch"}.`);
+      const bytes = await readBlob(cache, entry.oid);
+      if (bytes === null) throw new Error(`${path} isn't in the workspace's Git cache.`);
+      if (bytes === "large" || bytes.byteLength > MAX_READ_BYTES) throw new Error(`${path} is over 1 MiB; mount a worktree to read it.`);
+      if (bytes.subarray(0, 8000).includes(0)) throw new Error(`${path} is a binary file; mount a worktree to read it.`);
+      contents = new TextDecoder().decode(bytes);
+    } else {
+      const file = await this.#store.loaders.file({ ...this.#store.target(this.#project), ref, path });
+      if (file.isBinary) throw new Error(`${path} is a binary file; mount a worktree to read it.`);
+      if (file.size > MAX_READ_BYTES) throw new Error(`${path} is over 1 MiB; mount a worktree to read it.`);
+      contents = file.file.contents;
+    }
     await this.#observe("Read file", `Read ${path} at ${ref || "the default branch"}.`);
-    return file.file.contents;
+    return contents;
   }
 
   async push(branch: string, commitId: string, options: { force?: boolean } = {}): Promise<void> {
@@ -572,11 +627,11 @@ class ProjectSessionImpl extends RpcTarget implements Project {
   }
 
   /**
-   * `branch`'s head once the pushes and deletes queued on it apply, from `realHead`: what the next
-   * one expects to find there.
+   * `branch`'s head once the pushes and deletes queued on it apply, from `realHead`: where reads
+   * show it, and what the next push or delete expects to find there.
    */
   #queuedHead(branch: string, realHead: GitOid | null): GitOid | null {
-    const updates = this.#actions.undecided().flatMap(({ action }) => action.payload.branch !== branch ? []
+    const updates = this.#actions.pending().flatMap(({ action }) => action.payload.branch !== branch ? []
       : [{ expectedOldSha: action.payload.expectedOldSha, newSha: "newSha" in action.payload ? action.payload.newSha : ZERO_OID }]);
     return simulateBranchHead(realHead, updates);
   }
@@ -585,16 +640,105 @@ class ProjectSessionImpl extends RpcTarget implements Project {
     return this.#store.loaders.refs(this.#store.target(this.#project));
   }
 
-  async #head(ref?: string): Promise<ArtifactsCommitMetadata> {
+  /**
+   * The commit `ref` names as this session shows the project: a branch at its queued head, read
+   * from the workspace cache when a queued push or delete moved it; otherwise what Artifacts has;
+   * otherwise, for a full commit id, a commit only the cache has, such as one a queued push sends.
+   */
+  async #resolve(ref?: string): Promise<Resolved> {
+    const refs = await this.#refs();
+    const name = ref || refs.defaultBranch || (await this.#store.get(this.#project)).default_branch;
+    const real = refs.branches.find(branch => branch.name === name)?.hash ?? null;
+    const queued = this.#queuedHead(name, real);
+    if (queued !== real) {
+      if (queued === null) throw new Error(`The project has no ref ${name}: a queued delete removes it.`);
+      return await this.#cached(queued);
+    }
+    const remote = await this.#remoteCommit(name);
+    if (remote) return { id: remote.hash, remote };
+    if (isCommitOid(name)) {
+      using cache = await this.#queue.getGitCache();
+      const local = await cachedCommit(cache, name);
+      if (local) return { id: name, local };
+    }
+    throw new Error(ref ? `The project has no ref ${ref}.` : "Nothing has been pushed to the project yet.");
+  }
+
+  async #cached(id: GitOid): Promise<Resolved> {
+    using cache = await this.#queue.getGitCache();
+    const local = await cachedCommit(cache, id);
+    if (!local) throw new Error(`Commit ${id} isn't in the workspace's Git cache.`);
+    return { id, local };
+  }
+
+  /** The commit Artifacts has for `ref`, or null when it has none. */
+  async #remoteCommit(ref: string): Promise<ArtifactsCommitMetadata | null> {
     using repo = await this.#store.repo(this.#project);
-    const [commit] = await repo.log({ ...(ref ? { ref } : {}), limit: 1 });
-    if (!commit) throw new Error(ref ? `The project has no ref ${ref}.` : "Nothing has been pushed to the project yet.");
-    return commit;
+    try {
+      return (await repo.log({ ref, limit: 1 }))[0] ?? null;
+    } catch (error) {
+      // Artifacts refuses an id it doesn't have rather than finding no commits for it.
+      if (isCommitOid(ref)) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * The first-parent line from a cached commit back to the first commit Artifacts has (`next`), at
+   * most `max` commits. The first is never looked up in Artifacts: a queued head reads from the cache.
+   */
+  async #localChain(start: Resolved & { local: ParsedGitCommit }, max: number): Promise<{ commits: ProjectCommit[]; next?: GitOid }> {
+    using cache = await this.#queue.getGitCache();
+    const commits = [projectCommit(start.id, start.local)];
+    let next = start.local.parents[0];
+    while (next !== undefined && commits.length < max && !await this.#remoteCommit(next)) {
+      const commit = await cachedCommit(cache, next);
+      if (!commit) throw new Error(`Commit ${next} isn't in Artifacts or the workspace's Git cache.`);
+      commits.push(projectCommit(next, commit));
+      next = commit.parents[0];
+    }
+    return { commits, ...(next !== undefined ? { next } : {}) };
+  }
+
+  /**
+   * `start` and its first parents, newest first: at most `MAX_COMPARE_WALK` commits, the first
+   * `local` of them read from the workspace cache and the rest from Artifacts.
+   */
+  async #firstParentLine(start: Resolved): Promise<{ commits: ProjectCommit[]; local: number }> {
+    const local = start.local ? await this.#localChain(start as Resolved & { local: ParsedGitCommit }, MAX_COMPARE_WALK)
+      : { commits: [], next: start.id };
+    const count = local.commits.length;
+    if (local.next === undefined || count >= MAX_COMPARE_WALK) return { commits: local.commits, local: count };
+    using repo = await this.#store.repo(this.#project);
+    const remote = (await repo.log({ ref: local.next, limit: MAX_COMPARE_WALK - count })).map(commitFromMetadata);
+    return { commits: [...local.commits, ...remote], local: count };
+  }
+
+  async #compareInArtifacts(base: string, head: string): Promise<ProjectComparison> {
+    const diff = await this.#store.loaders.compare({ ...this.#store.target(this.#project), base, head, mode: "branch" });
+    const result: ProjectComparison = {
+      mergeBase: commitFromSdk(diff.mergeBase ?? diff.base),
+      head: commitFromSdk(diff.head),
+      commits: (diff.commits ?? []).map(commitFromSdk),
+      files: diff.files.map(file => ({
+        path: file.path,
+        ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        patch: file.patch,
+      })),
+      truncated: diff.truncated,
+    };
+    await this.#observe("Compare refs", `Compared ${head} with ${base}.`,
+      [result.mergeBase.id, result.head.id, ...result.commits.map(commit => commit.id)]);
+    return result;
   }
 
   /**
    * Authorizes the observation every read makes, reporting the project, and advertises the commit
-   * ids the read returns, so a workspace that mounts one pulls it from here.
+   * ids the read returns that Artifacts has, so a workspace that mounts one pulls it from here.
+   * A commit read from the cache is never advertised: Artifacts can't serve it until its push lands.
    */
   async #observe(title: string, description: string, commits: string[] = []): Promise<void> {
     await this.#queue.authorizeObservation({ title, description, subresources: [projectSubresource(this.#repo)] });
@@ -603,6 +747,9 @@ class ProjectSessionImpl extends RpcTarget implements Project {
     await advertiseCommits(cache, commits);
   }
 }
+
+/** A commit as a session shows it: one Artifacts has, or one only the workspace cache has. */
+type Resolved = { id: GitOid; local: ParsedGitCommit; remote?: undefined } | { id: GitOid; remote: ArtifactsCommitMetadata; local?: undefined };
 
 const ENTRY_TYPES: Record<ArtifactsTreeEntryType, ProjectFileEntry["type"]> = {
   tree: "folder", blob: "file", exec: "executable", symlink: "symlink", gitlink: "submodule",

@@ -165,12 +165,13 @@ describe("pushing and deleting branches", () => {
 
     const { submitted } = await host.queueLog("site");
     const short = next.slice(0, 12);
-    expect(submitted.map(({ description: d }) => [d.title, d.autoApprovable, d.actionKind?.tag, d.awaitDecision]))
+    // Reads show each queued action, so none asks the agent to wait for the user.
+    expect(submitted.map(({ description: d }) => [d.title, d.autoApprovable, d.actionKind?.tag, d.awaitDecision ?? false]))
       .toEqual([
-        [`Push ${short} to topic`, true, "projects.push", true],
-        [`Push ${short} to main`, false, "projects.push", true],
-        [`Push ${short} to feature`, false, "projects.push", true],
-        ["Delete branch feature", false, "projects.deleteBranch", true],
+        [`Push ${short} to topic`, true, "projects.push", false],
+        [`Push ${short} to main`, false, "projects.push", false],
+        [`Push ${short} to feature`, false, "projects.push", false],
+        ["Delete branch feature", false, "projects.deleteBranch", false],
       ]);
     expect(submitted[0]!.description.pushedCommits).toEqual([next]);
     expect(JSON.stringify(submitted[3]!.description.fields)).toContain(next);
@@ -195,6 +196,66 @@ describe("pushing and deleting branches", () => {
     expect(await heads()).toEqual({ main: next, topic: next });
     // The write tokens applying made are revoked, so the page lists only the ones people made.
     expect((await page.listTokens("site")).length).toBe(tokens);
+  });
+});
+
+describe("reads while pushes and deletes are queued", () => {
+  it("show each branch where its queued actions leave it, reading queued commits from the workspace cache", async () => {
+    const a = await projectWithHistory("site");
+    const host = env.TEST_PROJECTS.getByName("simulated");
+    const props = { accountId: a.accountId, project: "site" };
+    // main's own objects, made again from the same files: the cache pulls them from Artifacts in production.
+    const mainObjects = await commitObjects({ "README.md": "# Site\n", "src/index.ts": "export const answer = 41;\n" }, "Start the site");
+    expect(mainObjects.at(-1)!.id).toBe(a.main);
+    const objects = await commitObjects(
+      { "README.md": "# Site\n", "src/index.ts": "export const answer = 43;\n" }, "Answer again", a.main, 1_700_000_200);
+    const next = objects.at(-1)!.id;
+    await host.addCommit("site", next, [a.main], await pack(objects), objects);
+    await host.addCommit("site", a.main, [], new Uint8Array(), mainObjects);
+    await host.addCommit("site", a.feature, [a.main], new Uint8Array());
+
+    unwrap(await host.run("site", props, [["push", "topic", next]]));
+    unwrap(await host.run("site", props, [["push", "main", next]]));
+    unwrap(await host.run("site", props, [["deleteBranch", "feature"]]));
+    const read = async (...step: [string, ...unknown[]]) => unwrap(await host.run("site", props, [step]));
+
+    expect(await read("listBranches")).toEqual([{ name: "main", commit: next }, { name: "topic", commit: next }]);
+    expect(await read("resolveRef")).toBe(next);
+    expect((await read("getCommit", "topic") as { message: string; parents: string[] }))
+      .toMatchObject({ message: "Answer again", parents: [a.main] });
+    expect(failure(await host.run("site", props, [["resolveRef", "feature"]]))).toMatch(/queued delete/);
+    // The queued commit, then main's history from Artifacts, paged across the two.
+    expect((await read("listCommits", { ref: "main" }) as { id: string }[]).map(c => c.id)).toEqual([next, a.main]);
+    expect((await read("listCommits", { ref: "main", offset: 1, limit: 1 }) as { id: string }[]).map(c => c.id)).toEqual([a.main]);
+    expect(await read("readFile", "src/index.ts", "main")).toBe("export const answer = 43;\n");
+    expect(await read("listFiles", "", "topic")).toEqual([{ name: "src", type: "folder" }, { name: "README.md", type: "file" }]);
+    expect(await read("listFiles", "src", "topic")).toEqual([{ name: "index.ts", type: "file" }]);
+    expect(failure(await host.run("site", props, [["readFile", "src", "topic"]]))).toMatch(/isn't a file/);
+
+    const comparison = await read("compare", "main", "topic") as { commits: unknown[]; files: unknown[] };
+    expect(comparison.commits).toEqual([]);
+    expect(comparison.files).toEqual([]);
+    const ahead = await read("compare", a.main, "topic") as {
+      mergeBase: { id: string }; head: { id: string }; commits: { id: string }[];
+      files: { path: string; status: string; additions: number; deletions: number; patch: string }[];
+    };
+    expect([ahead.mergeBase.id, ahead.head.id, ahead.commits.map(c => c.id)]).toEqual([a.main, next, [next]]);
+    expect(ahead.files).toEqual([{
+      path: "src/index.ts", status: "modified", additions: 1, deletions: 1,
+      patch: "@@ -1 +1 @@\n-export const answer = 41;\n+export const answer = 43;\n",
+    }]);
+    // A commit Artifacts can't serve yet isn't advertised as one it can.
+    expect(await host.advertised("site")).not.toContain(next);
+
+    // Rejecting main's push puts main back where Artifacts has it.
+    const { submitted } = await host.queueLog("site");
+    unwrap(await host.rejectAction("site", props, submitted[1]!.actionId));
+    expect(await read("resolveRef", "main")).toBe(a.main);
+    // Once topic's push lands, Artifacts serves it.
+    expect(unwrap(await host.apply("site", props, [submitted[0]!.actionId])).applied).toEqual([submitted[0]!.actionId]);
+    expect(await read("readFile", "src/index.ts", "topic")).toBe("export const answer = 43;\n");
+    expect(await read("resolveRef", "topic")).toBe(next);
+    expect(await host.advertised("site")).toContain(next);
   });
 });
 

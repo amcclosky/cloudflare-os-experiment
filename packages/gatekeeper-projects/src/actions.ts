@@ -2,9 +2,8 @@
 // branch. Each binds, when it is queued, the head it expects the branch to be at, and applies
 // through receive-pack's compare-and-swap, so a branch that moved in between is never clobbered.
 //
-// Nothing is simulated: reads go to Artifacts, which has the commits only once a push applies. So
-// every action is `await-decision`, and the agent's turn waits for the user instead of reading a
-// project that doesn't show its push yet.
+// The session shows each queued push and delete as if it had landed (`simulation.ts` reads the
+// pushed commits from the workspace's Git cache), so the agent keeps working while the user decides.
 
 import type { RpcStub } from "cloudflare:workers";
 import type { ActionKind, GitCache, GitOid } from "@gadgets/workshop-shared/gatekeeper";
@@ -86,7 +85,7 @@ export const actions = defineActions<ProjectActionHost, ProjectActions>({
   push: {
     kind: PUSH,
     autoApprovable: true,
-    delivery: "await-decision",
+    delivery: "continue-with-simulation",
     describe: describePush,
     apply: (payload, host, ctx) => applyPush(payload, host, ctx.id, ctx.gitCache),
   },
@@ -94,7 +93,7 @@ export const actions = defineActions<ProjectActionHost, ProjectActions>({
     kind: PUSH,
     // Rule 5 for the default branch; rule 1 for a push that drops commits from the branch.
     autoApprovable: false,
-    delivery: "await-decision",
+    delivery: "continue-with-simulation",
     describe: describePush,
     apply: (payload, host, ctx) => applyPush(payload, host, ctx.id, ctx.gitCache),
   },
@@ -102,7 +101,7 @@ export const actions = defineActions<ProjectActionHost, ProjectActions>({
     kind: DELETE_BRANCH,
     // Rule 1: deletes a branch, and the commits only it had.
     autoApprovable: false,
-    delivery: "await-decision",
+    delivery: "continue-with-simulation",
     describe: payload => ({
       title: `Delete branch ${payload.branch}`,
       ...buildDescription("Deletes the branch. Commits no other branch or tag has are no longer reachable.")

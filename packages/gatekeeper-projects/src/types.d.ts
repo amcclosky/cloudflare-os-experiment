@@ -52,9 +52,10 @@ export interface Project {
 
   /**
    * Asks the user to approve setting `branch` to `commitId`, a full commit id from a worktree's
-   * commit, creating the branch if the project lacks it. Returns once the push is queued; your turn
-   * then waits for the user, and reads show the push only after it is approved. The user may have
-   * pushes to branches other than the default one approved automatically.
+   * commit, creating the branch if the project lacks it. Returns once the push is queued, and every
+   * read from then on shows the branch at `commitId`, so keep working; it lands once the user
+   * approves it. The user may have pushes to branches other than the default one approved
+   * automatically. If the user rejects it, the branch reads as it was.
    *
    * A push must keep every commit the branch has: `commitId` must descend from the branch's head
    * (read it again and rebase onto it if not). `options.force` replaces the branch's commits instead,
@@ -64,9 +65,9 @@ export interface Project {
   push(branch: string, commitId: string, options?: { force?: boolean }): Promise<void>;
 
   /**
-   * Asks the user to approve deleting `branch`, which a person always reviews. Throws for the
-   * default branch, or a branch the project doesn't have. Fails if the branch moves before the
-   * delete is approved.
+   * Asks the user to approve deleting `branch`, which a person always reviews. Reads leave the
+   * branch out from then on. Throws for the default branch, or a branch the project doesn't have.
+   * Fails if the branch moves before the delete is approved.
    */
   deleteBranch(branch: string): Promise<void>;
 }

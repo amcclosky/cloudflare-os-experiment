@@ -5,7 +5,7 @@
 import { RpcStub, RpcTarget } from "cloudflare:workers";
 import { GatekeeperTestHost, RecordingQueue, outcome, type Outcome } from "@gadgets/gatekeeper-kit/testing";
 import type {
-  ApplyActionsResult, BranchView, Gatekeeper, GatekeeperUserVerifier, GitCache, GitOid, GitPullHints,
+  ApplyActionsResult, BranchView, Gatekeeper, GatekeeperUserVerifier, GitCache, GitObjectType, GitOid, GitPullHints,
 } from "@gadgets/workshop-shared/gatekeeper";
 import { ProjectGatekeeper, ProjectsAccount, ProjectsVerifier } from "../src/projects.js";
 
@@ -44,6 +44,7 @@ class GitQueue extends RecordingQueue {
   readonly advertised = new Set<GitOid>();
   readonly parents = new Map<GitOid, GitOid[]>();
   readonly packs = new Map<GitOid, Uint8Array>();
+  readonly objects = new Map<GitOid, { type: GitObjectType; content: Uint8Array }>();
 
   async getGitCache() {
     return this.gitCache();
@@ -54,6 +55,10 @@ class GitQueue extends RecordingQueue {
     return new (class extends RpcTarget {
       async advertiseCommit(id: GitOid) {
         queue.advertised.add(id);
+      }
+
+      async get(id: GitOid) {
+        return queue.objects.get(id) ?? null;
       }
 
       async isAncestor(ancestor: GitOid, descendant: GitOid): Promise<boolean> {
@@ -87,11 +92,18 @@ export class TestProjects extends GatekeeperTestHost<ProjectProps, Cloudflare.En
     return new GitQueue();
   }
 
-  /** Puts a commit in the cache the facet's sessions and applies see, with `pack` holding it. */
-  addCommit(facetName: string, commit: GitOid, parents: GitOid[], pack: Uint8Array): void {
+  /**
+   * Puts a commit in the cache the facet's sessions and applies see, with `pack` holding it, and
+   * `objects` (its commit, trees and blobs) for reads of it.
+   */
+  addCommit(
+    facetName: string, commit: GitOid, parents: GitOid[], pack: Uint8Array,
+    objects: { id: GitOid; type: GitObjectType; body: Uint8Array }[] = [],
+  ): void {
     const queue = this.queue(facetName) as GitQueue;
     queue.parents.set(commit, parents);
     queue.packs.set(commit, pack);
+    for (const { id, type, body } of objects) queue.objects.set(id, { type, content: body });
   }
 
   /** Applies approved actions as the Workshop does, with the cache `addCommit()` filled. */
