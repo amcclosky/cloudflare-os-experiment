@@ -45,6 +45,19 @@ document.addEventListener("keydown", (event) => {
   if (submitter) submitForm(field.form, submitter, event);
 }, true);
 
+/**
+ * A phone's keyboard shrinks the Workshop's frame to the strip above it. A field that took focus
+ * before the frame shrank, as a dialog's first field does when the dialog opens, is then below the
+ * strip, and Safari doesn't scroll it back. So when the frame shrinks, bring the focused field into
+ * view (the sheet scrolls as a whole in a frame that short; see styles.css).
+ */
+window.addEventListener("resize", () => {
+  const field = document.activeElement;
+  if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+    requestAnimationFrame(() => field.scrollIntoView({ block: "nearest" }));
+  }
+});
+
 const element = document.getElementById("root");
 if (!element) throw new Error("Missing Projects page root.");
 
