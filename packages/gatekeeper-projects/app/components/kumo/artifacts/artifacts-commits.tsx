@@ -16,6 +16,7 @@ import {
 import {
   ArtifactsDiffBrowser,
   ArtifactsDiffToolbar,
+  initialDiffMode,
   type ArtifactsDiffListHandle,
 } from "./artifacts-diff";
 import {
@@ -676,7 +677,7 @@ function CommitDiffFiles({
   parent: string | undefined;
 }) {
   const { labels } = useArtifactsView();
-  const [mode, setMode] = useState<ArtifactsDiffMode>("split");
+  const [mode, setMode] = useState<ArtifactsDiffMode>(initialDiffMode);
   const [anyExpanded, setAnyExpanded] = useState(true);
   const diffs = useRef<ArtifactsDiffListHandle>(null);
   const data = resource.data;

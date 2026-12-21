@@ -498,6 +498,10 @@ function ArtifactsCreateRepo({
                   label={labels.branch}
                   required={false}
                   placeholder={labels.branchPlaceholder}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   value={branch}
                   onChange={(event) => setBranch(event.target.value)}
                 />
@@ -509,6 +513,8 @@ function ArtifactsCreateRepo({
               data-artifacts-focus=""
               required
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
               spellCheck={false}
               placeholder="my-repo"
               maxLength={NAME_MAX_LENGTH}

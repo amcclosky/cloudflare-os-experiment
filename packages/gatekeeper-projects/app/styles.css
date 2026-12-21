@@ -48,6 +48,21 @@ body,
   min-height: 100%;
 }
 
+/* The page's own stacking context, so Kumo's popups, portaled after #root and without a
+   z-index, paint above the page's sticky diff headers (z-10) instead of under them. */
+#root {
+  isolation: isolate;
+}
+
+/* iOS Safari zooms the page in on focusing a field whose text is under 16px, and stays zoomed. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
 body {
   margin: 0;
   font-family: var(--font-sans);

@@ -2744,6 +2744,18 @@ export const ArtifactsDiffList = forwardRef<
 });
 
 /**
+ * The layout the commit and compare views start in: split where its two
+ * columns fit, unified below the block's 640px compact width, where split
+ * columns cut each line off.
+ */
+export function initialDiffMode(): ArtifactsDiffMode {
+  return typeof window.matchMedia === "function" &&
+    !window.matchMedia("(min-width: 640px)").matches
+    ? "unified"
+    : "split";
+}
+
+/**
  * `ArtifactsDiffList` with the changed files tree beside it on wide
  * screens: choosing one opens it and scrolls to it. The commit and compare
  * views use it.

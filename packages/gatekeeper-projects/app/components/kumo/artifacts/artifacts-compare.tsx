@@ -10,6 +10,7 @@ import {
 import {
   ArtifactsDiffBrowser,
   ArtifactsDiffToolbar,
+  initialDiffMode,
   type ArtifactsDiffListHandle,
 } from "./artifacts-diff";
 import { ArtifactsRefPicker } from "./artifacts-repo-browser";
@@ -91,7 +92,7 @@ export function ArtifactsCompare({ className }: ArtifactsCompareProps) {
   const { location, labels, navigate, repoState } = useArtifactsView();
   const compare = useArtifactsCompare();
   const [view, setView] = useState<"files" | "commits">("files");
-  const [mode, setMode] = useState<ArtifactsDiffMode>("split");
+  const [mode, setMode] = useState<ArtifactsDiffMode>(initialDiffMode);
   const [anyExpanded, setAnyExpanded] = useState(true);
   const diffs = useRef<ArtifactsDiffListHandle>(null);
   const status = statusOf(compare);

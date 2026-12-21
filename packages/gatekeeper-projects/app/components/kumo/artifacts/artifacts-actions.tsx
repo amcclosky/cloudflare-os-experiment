@@ -538,6 +538,9 @@ function ForkDialog({ open, onOpenChange, finalFocus }: ActionDialogProps) {
               label={labels.forkName}
               maxLength={NAME_MAX_LENGTH}
               required
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
               spellCheck={false}
               disabled={pending}
               value={name}
