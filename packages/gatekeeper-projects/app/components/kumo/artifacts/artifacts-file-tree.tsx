@@ -497,8 +497,10 @@ function FileSheetBody({
   const rows = useRef<HTMLDivElement | null>(null);
   if (!location) return null;
 
+  // The sheet's height less its header, but at least 14rem: a frame shortened by the keyboard
+  // would leave the list nothing, and the page scrolls the whole sheet there instead.
   return (
-    <div className="flex h-[calc(85dvh-8.5rem-env(safe-area-inset-bottom,0px))] min-h-0 flex-col text-pretty [&>*:first-child]:shrink-0">
+    <div className="flex h-[max(14rem,calc(85dvh-8.5rem-env(safe-area-inset-bottom,0px)))] min-h-0 flex-col text-pretty [&>*:first-child]:shrink-0">
       <ArtifactsSheetSearch
         value={query}
         onValueChange={setQuery}

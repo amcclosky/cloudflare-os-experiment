@@ -63,6 +63,26 @@ body,
   }
 }
 
+/* A Kumo phone sheet is capped at 85dvh and scrolls only its body, between a fixed title and
+   footer. With a phone's keyboard up, the Workshop shrinks this frame to its visible part, as
+   little as 110px, which the handle and title alone fill, hiding the focused field. In a frame
+   that short the whole sheet scrolls as one column instead, so the browser can bring the focused
+   field into view. */
+@media (max-width: 639px) and (max-height: 30rem) {
+  [data-swipe-direction] {
+    max-height: 100dvh;
+  }
+  [data-swipe-direction] > div {
+    display: block;
+    max-height: 100dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  [data-swipe-direction] > div > [aria-hidden="true"]:first-child {
+    display: none;
+  }
+}
+
 body {
   margin: 0;
   font-family: var(--font-sans);

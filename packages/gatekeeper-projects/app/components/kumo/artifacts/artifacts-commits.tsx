@@ -347,7 +347,7 @@ export function ArtifactsCommitRow({ commit }: { commit: ArtifactsCommit }) {
   const short = shortHash(commit.hash);
   const committed = toMillis(commit.committedAt);
   return (
-    <div className={ROW_CLASSES}>
+    <div className={cn(ROW_CLASSES, "relative")}>
       <span className="grid min-w-0 flex-1 gap-0.5">
         <ArtifactsLink
           to={{
@@ -358,8 +358,10 @@ export function ArtifactsCommitRow({ commit }: { commit: ArtifactsCommit }) {
           }}
           data-artifacts-row=""
           onKeyDown={onRowKeyDown}
-          // Phones wrap the message to two lines instead of cutting it short.
-          className="max-w-full justify-self-start truncate font-medium text-kumo-default hover:underline focus-visible:underline focus-visible:outline-none @max-[640px]/artifacts:line-clamp-2 @max-[640px]/artifacts:whitespace-normal"
+          // Phones wrap the message to two lines instead of cutting it short,
+          // and take the whole row as the link's tap target: the message alone
+          // is far under a finger's 44px, and the row has no other control there.
+          className="max-w-full justify-self-start truncate font-medium text-kumo-default hover:underline focus-visible:underline focus-visible:outline-none @max-[640px]/artifacts:line-clamp-2 @max-[640px]/artifacts:whitespace-normal @max-[640px]/artifacts:after:absolute @max-[640px]/artifacts:after:inset-0 @max-[640px]/artifacts:after:content-['']"
         >
           {subject(commit.message, labels.noMessage)}
         </ArtifactsLink>

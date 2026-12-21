@@ -639,7 +639,9 @@ export function ArtifactsRepoTabs({ className }: { className?: string }) {
         aria-label={labels.repositoryTabs}
         // Top padding sits inside the scrolling tablist (not on the wrapper)
         // so the 2px :focus-visible ring is never clipped by overflow-y-hidden.
-        listClassName="h-9.5 px-3 pt-2"
+        // Phones drop the icons and tighten the gaps, so all four tabs fit
+        // instead of scrolling one out of view.
+        listClassName="h-9.5 px-3 pt-2 @max-[640px]/artifacts:gap-3"
         value={location.tab}
         onValueChange={(tab) => {
           // Focus stays on the tab, as tabs do.
@@ -654,7 +656,7 @@ export function ArtifactsRepoTabs({ className }: { className?: string }) {
             className: cn("text-kumo-default", phoneHidden(value)),
             label: (
               <span className="inline-flex items-center gap-1.5">
-                <Icon className="size-3.5" />
+                <Icon className="size-3.5 @max-[640px]/artifacts:hidden" />
                 {label}
               </span>
             ),
